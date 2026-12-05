@@ -1,0 +1,4 @@
+PyQt6>=6.8
+pywin32>=306
+pycaw>=20240210
+PyInstaller>=6.0
