@@ -1,5 +1,6 @@
 import base64
 import ctypes
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -13,6 +14,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from typing import Protocol, cast
 
 import comtypes
 from pycaw.pycaw import AudioUtilities
@@ -34,13 +36,13 @@ from PyQt6.QtGui import (
     QCursor,
     QFont,
     QIcon,
+    QLinearGradient,
     QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
-    QRegion,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -64,6 +66,8 @@ MAX_UPDATE_SIZE = 200 * 1024 * 1024
 DWMWA_TRANSITIONS_FORCEDISABLED = 3
 DWMWA_EXCLUDED_FROM_PEEK = 12
 DWMWA_CLOAKED = 14
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWCP_DONOTROUND = 1
 
 QUNS_RUNNING_D3D_FULL_SCREEN = 3
 
@@ -92,7 +96,9 @@ $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-O
 Function Await($WinRtTask, $ResultType) {
     $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
     $netTask = $asTask.Invoke($null, @($WinRtTask))
-    $netTask.Wait(-1) | Out-Null
+    if (-not $netTask.Wait(5000)) {
+        throw [System.TimeoutException]::new('WinRT operation timed out')
+    }
     $netTask.Result
 }
 
@@ -107,8 +113,20 @@ $mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMa
 
 Function Get-TargetSession {
     $s = $mgr.GetCurrentSession()
-    if ($s) { return $s }
     $all = $mgr.GetSessions()
+    if ($s) {
+        try {
+            if ($s.GetPlaybackInfo().PlaybackStatus.ToString() -eq 'Playing') { return $s }
+        } catch {}
+    }
+    foreach ($candidate in $all) {
+        try {
+            if ($candidate.GetPlaybackInfo().PlaybackStatus.ToString() -eq 'Playing') {
+                return $candidate
+            }
+        } catch {}
+    }
+    if ($s) { return $s }
     if ($all -and $all.Count -gt 0) { return $all[0] }
     return $null
 }
@@ -124,31 +142,26 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     $cmd = $line.Trim()
     if ($cmd -eq 'QUIT') { break }
 
-    $actionOk = $false
     $session = Get-TargetSession
 
     try {
         if ($cmd -eq 'PLAYPAUSE' -and $session) {
-            $actionOk = [bool](Await ($session.TryTogglePlayPauseAsync()) ([bool]))
-            Start-Sleep -Milliseconds 60
-        } elseif ($cmd -eq 'PLAY' -and $session) {
-            $actionOk = [bool](Await ($session.TryPlayAsync()) ([bool]))
+            [void](Await ($session.TryTogglePlayPauseAsync()) ([bool]))
             Start-Sleep -Milliseconds 60
         } elseif ($cmd -eq 'NEXT' -and $session) {
-            $actionOk = [bool](Await ($session.TrySkipNextAsync()) ([bool]))
+            [void](Await ($session.TrySkipNextAsync()) ([bool]))
             Start-Sleep -Milliseconds 100
         } elseif ($cmd -eq 'PREV' -and $session) {
-            $actionOk = [bool](Await ($session.TrySkipPreviousAsync()) ([bool]))
+            [void](Await ($session.TrySkipPreviousAsync()) ([bool]))
             Start-Sleep -Milliseconds 100
         } elseif ($cmd -match '^SEEK:(\d+)$' -and $session) {
             $seekTicks = 0L
             if ([long]::TryParse($Matches[1], [ref]$seekTicks)) {
-                $actionOk = [bool](Await ($session.TryChangePlaybackPositionAsync($seekTicks)) ([bool]))
+                [void](Await ($session.TryChangePlaybackPositionAsync($seekTicks)) ([bool]))
                 Start-Sleep -Milliseconds 60
             }
         }
     } catch {
-        $actionOk = $false
     }
 
     $session = Get-TargetSession
@@ -224,8 +237,6 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 
             $obj = @{
                 has_session = $true
-                action_ok   = $actionOk
-                app_id      = [string]$session.SourceAppUserModelId
                 title       = $title
                 artist      = $artist
                 playing     = $isPlaying
@@ -236,20 +247,20 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             } | ConvertTo-Json -Compress
             Write-Output $obj
         } catch {
-            Write-Output '{"has_session":false,"action_ok":false,"app_id":"","thumb_state":"none","thumb_b64":""}'
+            Write-Output '{"has_session":false,"thumb_state":"none","thumb_b64":""}'
         }
     } else {
         $script:lastTrackKey = ''
         $script:hasThumb = $false
         $script:thumbAttempts = 0
-        Write-Output '{"has_session":false,"action_ok":false,"app_id":"","thumb_state":"none","thumb_b64":""}'
+        Write-Output '{"has_session":false,"thumb_state":"none","thumb_b64":""}'
     }
     [Console]::Out.Flush()
 }
 '''
 
 
-def apply_glass_effect(hwnd: int, width: int, height: int, dpr: float, radius: int = 22) -> None:
+def apply_glass_effect(hwnd: int) -> None:
     """Configura atributos DWM nativos de ventana HUD sin foco ni bordes rectangulares."""
     # Desactivar transiciones nativas de DWM para evitar parpadeos al mostrar/ocultar
     dwm = ctypes.windll.dwmapi
@@ -265,66 +276,16 @@ def apply_glass_effect(hwnd: int, width: int, height: int, dpr: float, radius: i
         ex_style | win32con.WS_EX_NOACTIVATE | win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_TOPMOST,
     )
 
-    scale = max(1.0, dpr)
-    window_width = int(round(width * scale))
-    window_height = int(round(height * scale))
-    corner_size = int(round(radius * 2 * scale))
-    gdi32 = ctypes.windll.gdi32
-    gdi32.CreateRoundRectRgn.argtypes = [
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-    ]
-    gdi32.CreateRoundRectRgn.restype = ctypes.c_void_p
-    region = gdi32.CreateRoundRectRgn(
-        0,
-        0,
-        window_width + 1,
-        window_height + 1,
-        corner_size,
-        corner_size,
+    square = ctypes.c_int(DWMWCP_DONOTROUND)
+    dwm.DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        ctypes.byref(square),
+        ctypes.sizeof(square),
     )
-    if not region:
-        raise ctypes.WinError()
-
-    user32 = ctypes.windll.user32
-    user32.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
-    user32.SetWindowRgn.restype = ctypes.c_int
-    if not user32.SetWindowRgn(hwnd, region, True):
-        gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
-        gdi32.DeleteObject.restype = ctypes.c_int
-        gdi32.DeleteObject(region)
-        raise ctypes.WinError()
-
-    dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(2)), ctypes.sizeof(ctypes.c_int))
-
-
-def set_acrylic_backdrop(hwnd: int, enabled: bool, color: int = 0xC8101827) -> None:
-    class AccentPolicy(ctypes.Structure):
-        _fields_ = [
-            ("state", ctypes.c_int),
-            ("flags", ctypes.c_int),
-            ("gradient_color", ctypes.c_int),
-            ("animation_id", ctypes.c_int),
-        ]
-
-    class WindowCompositionAttributeData(ctypes.Structure):
-        _fields_ = [
-            ("attribute", ctypes.c_int),
-            ("data", ctypes.POINTER(AccentPolicy)),
-            ("size_of_data", ctypes.c_size_t),
-        ]
-
-    policy = AccentPolicy(4 if enabled else 0, 2, color, 0)
-    data = WindowCompositionAttributeData(19, ctypes.pointer(policy), ctypes.sizeof(policy))
-    ctypes.windll.user32.SetWindowCompositionAttribute(hwnd, ctypes.byref(data))
-
 
 def send_hardware_media_key(vk_code: int) -> None:
-    """Envía tecla multimedia extendida como respaldo cuando no hay sesión GSMTC activa."""
+    """Envía una tecla multimedia si no se puede iniciar el worker GSMTC."""
     scan = win32api.MapVirtualKey(vk_code, 0)
     win32api.keybd_event(vk_code, scan, win32con.KEYEVENTF_EXTENDEDKEY, 0)
     win32api.keybd_event(vk_code, scan, win32con.KEYEVENTF_EXTENDEDKEY | win32con.KEYEVENTF_KEYUP, 0)
@@ -424,17 +385,6 @@ def make_vector_pixmap(kind: str, size: int, color: QColor, dpr: float = 2.0) ->
 
 def make_vector_icon(kind: str, size: int, color: QColor, dpr: float = 2.0) -> QIcon:
     return QIcon(make_vector_pixmap(kind, size, color, dpr=dpr))
-
-
-AD_TITLES = frozenset({
-    "advertisement",
-    "anuncio",
-    "publicidad",
-    "sponsored",
-    "patrocinado",
-})
-
-_BROWSER_HINTS = ("chrome", "msedge", "edge", "firefox", "brave", "opera", "vivaldi", "arc")
 
 
 def _parse_version(version: str) -> tuple[int, int, int]:
@@ -612,10 +562,9 @@ def comprobar_actualizaciones() -> None:
 
 
 class MediaSignals(QObject):
-    # has_session, app_id, title, artist, playing, duration, position, thumb_state, thumb_b64
+    # has_session, title, artist, playing, duration, position, thumb_state, thumb_b64
     updated = pyqtSignal(
         bool,
-        str,
         str,
         str,
         bool,
@@ -625,7 +574,6 @@ class MediaSignals(QObject):
         str,
         arguments=[
             "has_session",
-            "app_id",
             "title",
             "artist",
             "playing",
@@ -635,7 +583,7 @@ class MediaSignals(QObject):
             "thumb_b64",
         ],
     )
-    restart_done = pyqtSignal(str, arguments=["error"])
+    failed = pyqtSignal(str, arguments=["message"])
 
 
 class PersistentMediaWorker:
@@ -693,19 +641,36 @@ class PersistentMediaWorker:
             )
             ready_line = self._proc.stdout.readline().strip() if self._proc.stdout else ""
             self._ready = (ready_line == "READY")
+            if not self._ready:
+                self.signals.failed.emit(
+                    "Windows no respondió a los controles multimedia; reintentando."
+                )
+                self._kill_process()
             return self._ready
-        except Exception:
-            self._proc = None
-            self._ready = False
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self._kill_process()
+            self.signals.failed.emit(f"No se pudo iniciar el control multimedia: {exc}")
             return False
 
     def _kill_process(self) -> None:
-        if self._proc is not None:
+        proc = self._proc
+        if proc is not None:
             try:
-                self._proc.kill()
-            except Exception:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            except OSError:
                 pass
-            self._proc = None
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        self._proc = None
         self._ready = False
 
     def _run(self) -> None:
@@ -723,10 +688,10 @@ class PersistentMediaWorker:
             is_seek = cmd == "SEEK"
             # Si el worker aún no está listo o murió, intentar reiniciar o usar tecla multimedia directa
             if not self._ready or self._proc is None or self._proc.poll() is not None:
-                if fallback_vk is not None and not is_seek:
-                    send_hardware_media_key(fallback_vk)
                 self._kill_process()
                 if not self._start_process():
+                    if fallback_vk is not None and not is_seek:
+                        send_hardware_media_key(fallback_vk)
                     time.sleep(0.5)
                     continue
 
@@ -741,12 +706,10 @@ class PersistentMediaWorker:
 
                 data = json.loads(raw)
                 has_session = bool(data.get("has_session", False))
-                action_ok = bool(data.get("action_ok", False))
 
-                if fallback_vk is not None and not is_seek and not action_ok:
+                if fallback_vk is not None and not is_seek and not has_session:
                     send_hardware_media_key(fallback_vk)
 
-                app_id = (data.get("app_id") or "").strip()
                 title = (data.get("title") or "").strip()
                 artist = (data.get("artist") or "").strip()
                 playing = bool(data.get("playing", False))
@@ -757,7 +720,6 @@ class PersistentMediaWorker:
 
                 self.signals.updated.emit(
                     has_session,
-                    app_id,
                     title,
                     artist,
                     playing,
@@ -766,9 +728,8 @@ class PersistentMediaWorker:
                     thumb_state,
                     thumb_b64,
                 )
-            except Exception:
-                if fallback_vk is not None:
-                    send_hardware_media_key(fallback_vk)
+            except (OSError, ValueError, TypeError, AssertionError, subprocess.SubprocessError) as exc:
+                self.signals.failed.emit(f"Se perdió la conexión multimedia: {exc}")
                 self._kill_process()
 
         self._kill_process()
@@ -948,18 +909,75 @@ class WavyProgressBar(QWidget):
         painter.drawEllipse(QPointF(progress_x, h), 4.5, 4.5)
 
 
+@dataclass(frozen=True)
+class AudioSourceVolume:
+    source_id: str
+    name: str
+    volume: int
+
+
+class _AudioProcessLike(Protocol):
+    def name(self) -> str: ...
+
+
+class _SimpleAudioVolumeLike(Protocol):
+    def GetMasterVolume(self) -> float: ...
+
+    def SetMasterVolume(self, level: float, event_context: object | None) -> None: ...
+
+
+class _AudioSessionLike(Protocol):
+    State: int
+    Process: _AudioProcessLike | None
+    DisplayName: str
+    SimpleAudioVolume: _SimpleAudioVolumeLike
+
+
 class AudioSignals(QObject):
-    updated = pyqtSignal(
-        int,
-        bool,
-        int,
-        arguments=["system_volume", "has_spotify", "spotify_volume"],
-    )
+    updated = pyqtSignal(int, object, arguments=["system_volume", "sources"])
     failed = pyqtSignal(str, arguments=["message"])
 
 
 class AudioVolumeWorker:
-    """Controla el volumen del dispositivo y la sesión de Spotify fuera del hilo UI."""
+    """Controla el volumen maestro y las sesiones activas de aplicaciones."""
+
+    MUSIC_APP_PROCESS_NAMES = {
+        "spotify.exe": "Spotify",
+        "tidal.exe": "TIDAL",
+        "applemusic.exe": "Apple Music",
+        "apple music.exe": "Apple Music",
+        "itunes.exe": "Apple Music",
+        "ytmusic.exe": "YouTube Music",
+        "youtube music.exe": "YouTube Music",
+        "youtube-music.exe": "YouTube Music",
+        "deezer.exe": "Deezer",
+        "amazon music.exe": "Amazon Music",
+        "amazonmusic.exe": "Amazon Music",
+        "musicbee.exe": "MusicBee",
+        "foobar2000.exe": "foobar2000",
+        "aimp.exe": "AIMP",
+        "qobuz.exe": "Qobuz",
+        "pandora.exe": "Pandora",
+    }
+    MUSIC_APP_DISPLAY_NAMES = {
+        "spotify": "Spotify",
+        "tidal": "TIDAL",
+        "applemusic": "Apple Music",
+        "itunes": "Apple Music",
+        "youtubemusic": "YouTube Music",
+        "ytmusic": "YouTube Music",
+        "deezer": "Deezer",
+        "amazonmusic": "Amazon Music",
+        "soundcloud": "SoundCloud",
+        "pandora": "Pandora",
+    }
+    BROWSER_PROCESS_NAMES = frozenset({
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+    })
 
     def __init__(self, signals: AudioSignals):
         self.signals = signals
@@ -972,20 +990,84 @@ class AudioVolumeWorker:
     def set_system_volume(self, value: int) -> None:
         self._commands.put(("system", value))
 
-    def set_spotify_volume(self, value: int) -> None:
-        self._commands.put(("spotify", value))
+    def set_source_volume(self, source_id: str, value: int) -> None:
+        self._commands.put((f"source:{source_id}", value))
 
     def stop(self) -> None:
         self._stop_event.set()
         self._commands.put(("quit", None))
 
-    @staticmethod
-    def _find_spotify_session():
-        for session in AudioUtilities.GetAllSessions():
-            process = session.Process
-            if process is not None and process.name().casefold() == "spotify.exe":
-                return session
+    @classmethod
+    def _music_app_name(cls, process_name: str, display_name: str = "") -> str | None:
+        process_key = os.path.basename(process_name.strip()).casefold()
+        app_name = cls.MUSIC_APP_PROCESS_NAMES.get(process_key)
+        if app_name is not None:
+            return app_name
+        if process_key not in cls.BROWSER_PROCESS_NAMES:
+            return None
+
+        display_key = re.sub(r"[^a-z0-9]+", "", display_name.casefold())
+        if not display_key:
+            return None
+        for alias, app_name in cls.MUSIC_APP_DISPLAY_NAMES.items():
+            if alias in display_key:
+                return app_name
         return None
+
+    @classmethod
+    def _get_active_source_sessions(
+        cls,
+    ) -> dict[str, tuple[str, list[tuple[_AudioSessionLike, int]]]]:
+        sources: dict[str, tuple[str, list[tuple[_AudioSessionLike, int]]]] = {}
+        for raw_session in AudioUtilities.GetAllSessions():
+            session = cast(_AudioSessionLike, raw_session)
+            try:
+                if int(session.State) != 1:
+                    continue
+                process = session.Process
+                if process is None:
+                    continue
+                process_name = process.name().strip()
+                process_key = os.path.basename(process_name).casefold()
+                if not process_key or process_key == "liquidisland.exe":
+                    continue
+                display_name = str(session.DisplayName or "")
+                name = cls._music_app_name(process_name, display_name)
+                if name is None:
+                    continue
+                source_id = process_key
+                if process_key in cls.BROWSER_PROCESS_NAMES:
+                    source_id = f"{process_key}:{name.casefold()}"
+                volume = round(session.SimpleAudioVolume.GetMasterVolume() * 100)
+                if source_id not in sources:
+                    sources[source_id] = (name, [])
+                sources[source_id][1].append((session, volume))
+            except Exception:
+                continue
+        return sources
+
+    @classmethod
+    def _get_active_sources(cls) -> list[AudioSourceVolume]:
+        sources = cls._get_active_source_sessions()
+        result = [
+            AudioSourceVolume(
+                source_id=source_id,
+                name=name,
+                volume=round(sum(volume for _, volume in sessions) / len(sessions)),
+            )
+            for source_id, (name, sessions) in sources.items()
+            if sessions
+        ]
+        return sorted(result, key=lambda source: (source.name.casefold(), source.source_id))
+
+    @classmethod
+    def _set_source_volume(cls, source_id: str, value: int) -> None:
+        sources = cls._get_active_source_sessions()
+        sessions = sources.get(source_id, ("", []))[1]
+        if not sessions:
+            raise RuntimeError(f"No hay una sesión activa de audio para {source_id}.")
+        for session, _ in sessions:
+            session.SimpleAudioVolume.SetMasterVolume(value / 100.0, None)
 
     @staticmethod
     def _get_endpoint_volume():
@@ -1015,19 +1097,12 @@ class AudioVolumeWorker:
                     if command == "system" and value is not None:
                         endpoint = self._get_endpoint_volume()
                         endpoint.SetMasterVolumeLevelScalar(value / 100.0, None)
-                    elif command == "spotify" and value is not None:
-                        session = self._find_spotify_session()
-                        if session is None:
-                            raise RuntimeError("No hay una sesión de audio activa de Spotify.")
-                        session.SimpleAudioVolume.SetMasterVolume(value / 100.0, None)
+                    elif command.startswith("source:") and value is not None:
+                        self._set_source_volume(command.removeprefix("source:"), value)
 
                     endpoint = self._get_endpoint_volume()
                     system_volume = round(endpoint.GetMasterVolumeLevelScalar() * 100)
-                    session = self._find_spotify_session()
-                    spotify_volume = 0
-                    if session is not None:
-                        spotify_volume = round(session.SimpleAudioVolume.GetMasterVolume() * 100)
-                    self.signals.updated.emit(system_volume, session is not None, spotify_volume)
+                    self.signals.updated.emit(system_volume, self._get_active_sources())
                     self._last_error = ""
                 except Exception as exc:
                     message = f"Error al consultar el volumen: {exc}"
@@ -1044,79 +1119,67 @@ class LiquidGlassIsland(QWidget):
             "name": "ÁRTICO",
             "accent": "#87D9FF",
             "accent_rgba": (135, 217, 255, 240),
-            "panel": (13, 21, 33, 100),
-            "border": (255, 255, 255, 75),
-            "top_line": (255, 255, 255, 32),
+            "panel": (7, 12, 20, 232),
+            "border": (150, 190, 220, 42),
+            "top_line": (220, 240, 255, 32),
             "button_text": "#F0F8FF",
             "button_background": "rgba(255, 255, 255, 20)",
             "button_border": "rgba(255, 255, 255, 50)",
-            "backdrop": 0xC8101827,
-            "acrylic": True,
         },
         {
             "name": "VIOLETA",
             "accent": "#CC8BFF",
             "accent_rgba": (204, 139, 255, 245),
-            "panel": (26, 14, 43, 118),
-            "border": (222, 186, 255, 112),
-            "top_line": (225, 186, 255, 145),
+            "panel": (14, 8, 24, 232),
+            "border": (190, 150, 230, 52),
+            "top_line": (225, 186, 255, 48),
             "button_text": "#F3E4FF",
             "button_background": "rgba(177, 115, 255, 48)",
             "button_border": "rgba(208, 170, 255, 120)",
-            "backdrop": 0xC81A1029,
-            "acrylic": True,
         },
         {
             "name": "ESMERALDA",
             "accent": "#69E8B4",
             "accent_rgba": (105, 232, 180, 245),
-            "panel": (9, 35, 29, 116),
-            "border": (164, 255, 220, 112),
-            "top_line": (164, 255, 220, 145),
+            "panel": (5, 19, 16, 232),
+            "border": (130, 210, 175, 48),
+            "top_line": (164, 255, 220, 48),
             "button_text": "#DDFEEF",
             "button_background": "rgba(65, 205, 145, 42)",
             "button_border": "rgba(145, 255, 205, 110)",
-            "backdrop": 0xC8192B23,
-            "acrylic": True,
         },
         {
             "name": "ÁMBAR",
             "accent": "#FFC468",
             "accent_rgba": (255, 196, 104, 245),
-            "panel": (38, 27, 11, 118),
-            "border": (255, 215, 145, 112),
-            "top_line": (255, 215, 145, 145),
+            "panel": (22, 15, 7, 232),
+            "border": (235, 186, 110, 48),
+            "top_line": (255, 215, 145, 48),
             "button_text": "#FFF0D5",
             "button_background": "rgba(235, 166, 64, 42)",
             "button_border": "rgba(255, 210, 135, 112)",
-            "backdrop": 0xC8291C0D,
-            "acrylic": True,
         },
         {
             "name": "ROSA",
             "accent": "#FF81AE",
             "accent_rgba": (255, 129, 174, 245),
-            "panel": (40, 14, 28, 118),
-            "border": (255, 177, 200, 118),
-            "top_line": (255, 177, 200, 150),
+            "panel": (24, 8, 16, 232),
+            "border": (230, 145, 175, 50),
+            "top_line": (255, 177, 200, 48),
             "button_text": "#FFE5EF",
             "button_background": "rgba(245, 100, 155, 44)",
             "button_border": "rgba(255, 165, 195, 115)",
-            "backdrop": 0xC829121D,
-            "acrylic": True,
         },
         {
             "name": "NEÓN",
             "accent": "#C78BFF",
             "accent_rgba": (204, 139, 255, 245),
-            "panel": (20, 13, 34, 246),
-            "border": (198, 139, 255, 145),
-            "top_line": (102, 222, 255, 180),
+            "panel": (12, 7, 22, 238),
+            "border": (170, 125, 225, 70),
+            "top_line": (102, 222, 255, 70),
             "button_text": "#E8D8FF",
             "button_background": "rgba(177, 115, 255, 48)",
             "button_border": "rgba(208, 170, 255, 120)",
-            "backdrop": 0xC81A1029,
-            "acrylic": False,
         },
     )
 
@@ -1133,25 +1196,26 @@ class LiquidGlassIsland(QWidget):
 
         self.panel_width = 500
         self.panel_height = 250
+        self._base_panel_height = 222
+        self._source_row_height = 28
         self.setFixedSize(self.panel_width, self.panel_height)
-        self._apply_rounded_mask()
 
         self.is_expanded = False
         self.is_playing = False
         self.theme_index = 0
         self._updating_volume_sliders = False
+        self._source_rows: dict[str, tuple[QWidget, QLabel, QSlider, QLabel]] = {}
+        self._audio_source_order: tuple[str, ...] = ()
+        self._volume_slider_style = ""
         self.hide_counter = 0
         self._triggered_by_hover = False
         self._glass_applied = False
         self._current_track_key = ""
-        self._restarting_app = False
-        self._last_ad_restart_ts = 0.0
-
         self.init_ui()
         self.update_screen_metrics()
         self.move(self.target_x, self.hidden_y)
 
-        # Aplicar cristal nativo, región redondeada y flags sin foco una sola vez
+        # Aplicar atributos nativos de ventana sin foco una sola vez
         self._ensure_glass_setup()
 
         primary = QApplication.primaryScreen()
@@ -1170,7 +1234,7 @@ class LiquidGlassIsland(QWidget):
         # Worker multimedia persistente (sin spawns lentos ni retrasos)
         self.media_signals = MediaSignals()
         self.media_signals.updated.connect(self.on_media_updated)
-        self.media_signals.restart_done.connect(self._on_restart_done)
+        self.media_signals.failed.connect(self.on_media_worker_failed)
         self.media_worker = PersistentMediaWorker(self.media_signals)
 
         self.media_timer = QTimer(self)
@@ -1187,27 +1251,11 @@ class LiquidGlassIsland(QWidget):
         if self._glass_applied:
             return
         try:
-            apply_glass_effect(
-                int(self.winId()),
-                self.panel_width,
-                self.panel_height,
-                self.devicePixelRatioF(),
-                radius=22,
-            )
-            set_acrylic_backdrop(
-                int(self.winId()),
-                self.current_theme["acrylic"],
-                self.current_theme["backdrop"],
-            )
-            self._apply_rounded_mask()
+            hwnd = int(self.winId())
+            apply_glass_effect(hwnd)
             self._glass_applied = True
         except Exception:
             pass
-
-    def _apply_rounded_mask(self) -> None:
-        shape = QPainterPath()
-        shape.addRoundedRect(QRectF(self.rect()), 24, 24)
-        self.setMask(QRegion(shape.toFillPolygon().toPolygon()))
 
     def _get_target_screen_geometry(self) -> QRect:
         screen = QApplication.primaryScreen()
@@ -1436,7 +1484,7 @@ class LiquidGlassIsland(QWidget):
 
     def init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(20, 12, 20, 14)
+        main_layout.setContentsMargins(20, 13, 20, 15)
         main_layout.setSpacing(6)
 
         dpr = max(1.0, self.devicePixelRatioF())
@@ -1605,11 +1653,12 @@ class LiquidGlassIsland(QWidget):
         self.system_volume_slider, self.system_volume_value = self._create_volume_row(
             main_layout, "Windows"
         )
-        self.spotify_volume_slider, self.spotify_volume_value = self._create_volume_row(
-            main_layout, "Spotify"
-        )
         self.system_volume_slider.valueChanged.connect(self._queue_system_volume)
-        self.spotify_volume_slider.valueChanged.connect(self._queue_spotify_volume)
+        self.source_rows_container = QWidget(self)
+        self.source_rows_layout = QVBoxLayout(self.source_rows_container)
+        self.source_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.source_rows_layout.setSpacing(2)
+        main_layout.addWidget(self.source_rows_container)
         self._volume_update_timer = QTimer(self)
         self._volume_update_timer.setSingleShot(True)
         self._volume_update_timer.setInterval(50)
@@ -1629,14 +1678,31 @@ class LiquidGlassIsland(QWidget):
     def _update_position_display(self, position: float) -> None:
         self.position_label.setText(self._format_media_time(position))
 
+    @staticmethod
+    def _style_volume_container(container: QWidget) -> None:
+        container.setObjectName("volumeRow")
+        container.setStyleSheet("""
+            QWidget#volumeRow {
+                background: rgba(255, 255, 255, 9);
+                border: 1px solid rgba(255, 255, 255, 18);
+                border-radius: 9px;
+            }
+            QWidget#volumeRow:hover {
+                background: rgba(255, 255, 255, 14);
+                border-color: rgba(255, 255, 255, 34);
+            }
+        """)
+
     def _create_volume_row(self, parent_layout: QVBoxLayout, name: str) -> tuple[QSlider, QLabel]:
-        row = QHBoxLayout()
+        container = QWidget(self)
+        row = QHBoxLayout(container)
+        row.setContentsMargins(8, 0, 8, 0)
         row.setSpacing(10)
 
         label = QLabel(name)
-        label.setFixedWidth(66)
+        label.setFixedWidth(88)
         label.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
-        label.setStyleSheet("color: rgba(255, 255, 255, 205); background: transparent;")
+        label.setStyleSheet("color: rgba(255, 255, 255, 225); background: transparent;")
         row.addWidget(label)
 
         slider = QSlider(Qt.Orientation.Horizontal)
@@ -1648,13 +1714,49 @@ class LiquidGlassIsland(QWidget):
         row.addWidget(slider, stretch=1)
 
         value_label = QLabel("—")
-        value_label.setFixedWidth(34)
+        value_label.setFixedWidth(38)
         value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         value_label.setFont(QFont("Segoe UI", 8))
-        value_label.setStyleSheet("color: rgba(255, 255, 255, 160); background: transparent;")
+        value_label.setStyleSheet("color: rgba(255, 255, 255, 185); background: transparent;")
         row.addWidget(value_label)
-        parent_layout.addLayout(row)
+        self._style_volume_container(container)
+        parent_layout.addWidget(container)
         return slider, value_label
+
+    def _create_source_volume_row(
+        self, source: AudioSourceVolume
+    ) -> tuple[QWidget, QLabel, QSlider, QLabel]:
+        container = QWidget(self.source_rows_container)
+        row = QHBoxLayout(container)
+        row.setContentsMargins(8, 0, 8, 0)
+        row.setSpacing(10)
+
+        name_label = QLabel(source.name)
+        name_label.setFixedWidth(88)
+        name_label.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        name_label.setStyleSheet("color: rgba(255, 255, 255, 225); background: transparent;")
+        row.addWidget(name_label)
+
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(0, 100)
+        slider.setValue(source.volume)
+        slider.setFixedHeight(20)
+        slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        slider.setStyleSheet(self._volume_slider_style)
+        slider.valueChanged.connect(
+            lambda value, source_id=source.source_id: self._queue_source_volume(source_id, value)
+        )
+        row.addWidget(slider, stretch=1)
+
+        value_label = QLabel(f"{source.volume}%")
+        value_label.setFixedWidth(38)
+        value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        value_label.setFont(QFont("Segoe UI", 8))
+        value_label.setStyleSheet("color: rgba(255, 255, 255, 185); background: transparent;")
+        row.addWidget(value_label)
+        self._style_volume_container(container)
+        return container, name_label, slider, value_label
 
     def _queue_system_volume(self, value: int) -> None:
         if self._updating_volume_sliders:
@@ -1664,11 +1766,13 @@ class LiquidGlassIsland(QWidget):
         if not self._volume_update_timer.isActive():
             self._volume_update_timer.start()
 
-    def _queue_spotify_volume(self, value: int) -> None:
+    def _queue_source_volume(self, source_id: str, value: int) -> None:
         if self._updating_volume_sliders:
             return
-        self.spotify_volume_value.setText(f"{value}%")
-        self._pending_volumes["spotify"] = value
+        row = self._source_rows.get(source_id)
+        if row is not None:
+            row[3].setText(f"{value}%")
+        self._pending_volumes[f"source:{source_id}"] = value
         if not self._volume_update_timer.isActive():
             self._volume_update_timer.start()
 
@@ -1679,35 +1783,57 @@ class LiquidGlassIsland(QWidget):
             if target == "system":
                 self.audio_worker.set_system_volume(value)
             else:
-                self.audio_worker.set_spotify_volume(value)
+                self.audio_worker.set_source_volume(target.removeprefix("source:"), value)
 
-    def on_audio_updated(self, system_volume: int, has_spotify: bool, spotify_volume: int) -> None:
+    def on_audio_updated(self, system_volume: int, sources: list[AudioSourceVolume]) -> None:
         self._updating_volume_sliders = True
         try:
             self.system_volume_slider.setToolTip("Volumen general de Windows")
-            self.spotify_volume_slider.setToolTip("Volumen de la sesión de audio de Spotify")
             if self.system_volume_slider.isSliderDown():
                 self.system_volume_value.setText(f"{self.system_volume_slider.value()}%")
             else:
                 self.system_volume_value.setText(f"{system_volume}%")
                 self.system_volume_slider.setValue(system_volume)
-            self.spotify_volume_slider.setEnabled(has_spotify)
-            if has_spotify:
-                self.spotify_volume_slider.setToolTip("Volumen de la sesión de audio de Spotify")
-                if self.spotify_volume_slider.isSliderDown():
-                    self.spotify_volume_value.setText(f"{self.spotify_volume_slider.value()}%")
-                else:
-                    self.spotify_volume_value.setText(f"{spotify_volume}%")
-                    self.spotify_volume_slider.setValue(spotify_volume)
-            else:
-                self.spotify_volume_value.setText("—")
-                self.spotify_volume_slider.setToolTip("Abre Spotify e inicia una reproducción para activar este control")
+            self._update_audio_source_rows(sources)
         finally:
             self._updating_volume_sliders = False
 
     def on_audio_failed(self, message: str) -> None:
         self.system_volume_slider.setToolTip(message)
-        self.spotify_volume_slider.setToolTip(message)
+        for _, _, slider, _ in self._source_rows.values():
+            slider.setToolTip(message)
+
+    def _update_audio_source_rows(self, sources: list[AudioSourceVolume]) -> None:
+        ordered_sources = sorted(sources, key=lambda source: (source.name.casefold(), source.source_id))
+        source_order = tuple(source.source_id for source in ordered_sources)
+        if source_order != self._audio_source_order:
+            for container, _, _, _ in self._source_rows.values():
+                self.source_rows_layout.removeWidget(container)
+                container.deleteLater()
+            self._source_rows.clear()
+            self._audio_source_order = source_order
+
+            for source in ordered_sources:
+                row = self._create_source_volume_row(source)
+                self._source_rows[source.source_id] = row
+                self.source_rows_layout.addWidget(row[0])
+
+        for source in ordered_sources:
+            _, name_label, slider, value_label = self._source_rows[source.source_id]
+            name_label.setText(source.name)
+            slider.setToolTip(f"Volumen de {source.name}")
+            if slider.isSliderDown():
+                value_label.setText(f"{slider.value()}%")
+            else:
+                slider.setValue(source.volume)
+                value_label.setText(f"{source.volume}%")
+
+        panel_height = self._base_panel_height + len(ordered_sources) * self._source_row_height
+        if panel_height != self.panel_height:
+            self.panel_height = panel_height
+            self.setFixedSize(self.panel_width, self.panel_height)
+            self.update_screen_metrics()
+            self.move(self.target_x, self.shown_y if self.is_expanded else self.hidden_y)
 
     def toggle_theme(self) -> None:
         self.theme_index = (self.theme_index + 1) % len(self.THEMES)
@@ -1727,30 +1853,37 @@ class LiquidGlassIsland(QWidget):
             }}
             QPushButton:hover {{ background: {theme["button_background"]}; }}
         """)
+        play_hover = QColor(*theme["accent_rgba"]).lighter(112).name()
+        self.play_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {theme["accent"]};
+                border: 1px solid {theme["button_border"]};
+                border-radius: 19px;
+            }}
+            QPushButton:hover {{ background: {play_hover}; }}
+        """)
         self.wave_bar.accent_color = QColor(*theme["accent_rgba"])
         panel_style = f"""
             QSlider::groove:horizontal {{
-                height: 4px; background: rgba(255,255,255,38); border-radius: 2px;
+                height: 5px; background: rgba(255,255,255,42); border-radius: 3px;
             }}
             QSlider::sub-page:horizontal {{
-                background: {theme["accent"]}; border-radius: 2px;
+                background: {theme["accent"]}; border-radius: 3px;
             }}
             QSlider::handle:horizontal {{
-                width: 12px; margin: -5px 0; border-radius: 6px;
+                width: 13px; margin: -5px 0; border-radius: 7px;
                 background: {theme["button_text"]}; border: 1px solid {theme["accent"]};
             }}
+            QSlider::handle:horizontal:hover {{
+                background: {theme["accent"]};
+            }}
         """
+        self._volume_slider_style = panel_style
         self.system_volume_slider.setStyleSheet(panel_style)
-        self.spotify_volume_slider.setStyleSheet(panel_style)
+        for _, _, slider, _ in self._source_rows.values():
+            slider.setStyleSheet(panel_style)
         self.update()
         self.wave_bar.update()
-        if self._glass_applied:
-            set_acrylic_backdrop(
-                int(self.winId()),
-                theme["acrylic"],
-                theme["backdrop"],
-            )
-            self._apply_rounded_mask()
 
     @staticmethod
     def _launch_shortcut(target: str) -> None:
@@ -1763,14 +1896,38 @@ class LiquidGlassIsland(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path = QPainterPath()
-        path.addRoundedRect(rect, 24, 24)
         theme = self.current_theme
-        painter.fillPath(path, QColor(*theme["panel"]))
-        painter.setPen(QPen(QColor(*theme["border"]), 1.2))
-        painter.drawPath(path)
-        painter.setPen(QPen(QColor(*theme["top_line"]), 2.0))
-        painter.drawLine(QPointF(30, 2), QPointF(self.width() - 30, 2))
+        panel_color = QColor(*theme["panel"])
+        gradient = QLinearGradient(0, 0, self.width(), self.height())
+        gradient.setColorAt(0.0, panel_color.lighter(108))
+        gradient.setColorAt(0.55, panel_color)
+        gradient.setColorAt(1.0, panel_color.darker(118))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(gradient)
+        painter.drawRoundedRect(rect, 22, 22)
+
+        glow = QLinearGradient(0, 0, self.width(), 0)
+        accent = QColor(*theme["accent_rgba"])
+        accent.setAlpha(22)
+        glow.setColorAt(0.0, accent)
+        glow.setColorAt(0.58, QColor(0, 0, 0, 0))
+        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 22, 22)
+        painter.setClipPath(clip)
+        painter.fillRect(QRectF(0, 0, self.width(), 88), glow)
+        painter.restore()
+
+        painter.setPen(QPen(QColor(*theme["border"]), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(rect, 22, 22)
+        top_line = QLinearGradient(24, 2, self.width() - 24, 2)
+        top_line.setColorAt(0.0, QColor(255, 255, 255, 0))
+        top_line.setColorAt(0.5, QColor(*theme["top_line"]))
+        top_line.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setPen(QPen(top_line, 1.0))
+        painter.drawLine(QPointF(24, 2), QPointF(self.width() - 24, 2))
 
     def _reset_album_art(self) -> None:
         self._has_album_art = False
@@ -1841,96 +1998,13 @@ class LiquidGlassIsland(QWidget):
     def seek_to_position(self, position: float) -> None:
         self.media_worker.seek_to(position)
 
-    @staticmethod
-    def _is_advertisement(app_id: str, title: str, artist: str, duration: float, playing: bool) -> bool:
-        if not playing:
-            return False
-        app = app_id.strip().lower()
-        if any(b in app for b in _BROWSER_HINTS):
-            return False
-
-        t = title.strip().lower()
-        a = artist.strip().lower()
-        if not t:
-            return False
-
-        if t in AD_TITLES and (not a or "spotify" in a or (0.0 < duration <= 65.0)):
-            return True
-        if ("spotify" in app or not app) and t == "spotify" and not a and duration <= 65.0:
-            return True
-        return False
-
-    def _trigger_ad_restart(self, app_id: str) -> None:
-        now = time.monotonic()
-        if self._restarting_app or (now - self._last_ad_restart_ts) < 15.0:
-            return
-
-        self._restarting_app = True
-        self._last_ad_restart_ts = now
-        self._current_track_key = ""
-        self.is_playing = False
-        self.wave_bar.reset()
-        self.duration_label.setText("0:00")
-        self._reset_album_art()
-        self.play_btn.setIcon(self._play_icon)
-        self.title_label.setText("Anuncio detectado")
-        self.artist_label.setText("Reiniciando aplicación...")
-
-        def worker() -> None:
-            app_low = app_id.strip().lower()
-            is_spotify = ("spotify" in app_low) or (not app_low)
-            proc_name = "Spotify.exe" if is_spotify else (os.path.basename(app_id) if app_low.endswith(".exe") else None)
-            error_message = ""
-
-            try:
-                if proc_name:
-                    subprocess.run(
-                        ["taskkill", "/IM", proc_name, "/T", "/F"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                        timeout=5,
-                        check=True,
-                    )
-                time.sleep(0.9)
-
-                if is_spotify:
-                    os.startfile("spotify:")
-                elif "!" in app_id:
-                    subprocess.Popen(
-                        ["explorer.exe", f"shell:AppsFolder\\{app_id}"],
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                else:
-                    raise RuntimeError("No se pudo identificar cómo volver a abrir la aplicación.")
-
-                time.sleep(2.8)
-                self.media_worker.send_action("PLAY", None)
-                time.sleep(1.2)
-                self.media_worker.send_action("PLAY", None)
-            except subprocess.CalledProcessError:
-                error_message = f"No se pudo cerrar {proc_name or 'la aplicación'}."
-            except subprocess.TimeoutExpired:
-                error_message = "Se agotó el tiempo de espera al cerrar la aplicación."
-            except Exception as exc:
-                error_message = f"No se pudo reiniciar la aplicación: {exc}"
-            finally:
-                self.media_signals.restart_done.emit(error_message)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_restart_done(self, error: str) -> None:
-        self._restarting_app = False
-        if error:
-            self.title_label.setText("Error al reiniciar")
-            self.artist_label.setText(error)
-            self.artist_label.setToolTip(error)
-        self.media_worker.request_poll()
+    def on_media_worker_failed(self, message: str) -> None:
+        if not self._current_track_key:
+            self.artist_label.setText(message)
 
     def on_media_updated(
         self,
         has_session: bool,
-        app_id: str,
         title: str,
         artist: str,
         playing: bool,
@@ -1939,13 +2013,6 @@ class LiquidGlassIsland(QWidget):
         thumb_state: str,
         thumb_b64: str,
     ) -> None:
-        if self._restarting_app:
-            return
-
-        if has_session and self._is_advertisement(app_id, title, artist, duration, playing):
-            self._trigger_ad_restart(app_id)
-            return
-
         if not has_session or (not title and not artist):
             self._current_track_key = ""
             self.title_label.setText("Nada reproduciéndose")
