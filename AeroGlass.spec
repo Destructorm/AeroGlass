@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['LiquidIsland.py'],
+    ['AeroGlass.py'],
     pathex=[],
     binaries=[],
     datas=[],

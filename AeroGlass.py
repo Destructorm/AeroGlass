@@ -57,6 +57,8 @@ import win32api
 import win32con
 import win32gui
 
+from bottom_hud import BottomDockHUD
+
 
 VERSION = "1.0.0"
 GITHUB_REPO = "Destructorm/App-HUD-Win"
@@ -2058,7 +2060,10 @@ class LiquidGlassIsland(QWidget):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     window = LiquidGlassIsland()
+    bottom_dock = BottomDockHUD(fullscreen_checker=window.is_fullscreen_game_active)
     app.aboutToQuit.connect(window.cleanup)
+    app.aboutToQuit.connect(bottom_dock.cleanup)
+    bottom_dock.show()
     if getattr(sys, "frozen", False):
         QTimer.singleShot(
             0,
