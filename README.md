@@ -19,8 +19,7 @@
 - **Efecto cristal (*Acrylic Blur*):** Desenfoque translúcido nativo en Windows 11.
 - **Control multimedia:** Muestra la canción y el artista actuales con controles de reproducción.
 - **Ocultación inteligente:** Visible en el escritorio o al deslizar el ratón por el borde superior central; se oculta automáticamente al abrir juegos o apps a pantalla completa.
-- **Accesos directos:** Lanzadores rápidos en la barra superior.
-- **Dock inferior:** Accesos directos y reloj en un HUD de cristal que aparece al acercar el cursor al borde inferior y se oculta en pantalla completa.
+- **Monitor del sistema:** Activa «PC» en el panel superior para consultar el uso de CPU/GPU, memoria, disco, red y tiempo de actividad.
 - **Ligero:** Ocupa solo 32MB de RAM (Win11) en uso.
 
 ## Uso

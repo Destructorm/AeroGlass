@@ -46,6 +46,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -57,7 +58,7 @@ import win32api
 import win32con
 import win32gui
 
-from bottom_hud import BottomDockHUD
+from system_monitor import SystemMonitorPanel
 
 
 VERSION = "1.0.0"
@@ -1200,6 +1201,7 @@ class LiquidGlassIsland(QWidget):
         self.panel_height = 250
         self._base_panel_height = 222
         self._source_row_height = 28
+        self._system_info_extra_height = 94
         self.setFixedSize(self.panel_width, self.panel_height)
 
         self.is_expanded = False
@@ -1209,6 +1211,7 @@ class LiquidGlassIsland(QWidget):
         self._source_rows: dict[str, tuple[QWidget, QLabel, QSlider, QLabel]] = {}
         self._audio_source_order: tuple[str, ...] = ()
         self._volume_slider_style = ""
+        self._system_info_enabled = False
         self.hide_counter = 0
         self._triggered_by_hover = False
         self._glass_applied = False
@@ -1527,6 +1530,14 @@ class LiquidGlassIsland(QWidget):
         self.theme_btn.setToolTip("Cambiar diseño de color")
         self.theme_btn.clicked.connect(self.toggle_theme)
         top_bar.addWidget(self.theme_btn)
+
+        self.system_info_toggle = QCheckBox("PC")
+        self.system_info_toggle.setToolTip("Mostrar información del sistema")
+        self.system_info_toggle.setFixedHeight(24)
+        self.system_info_toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.system_info_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.system_info_toggle.toggled.connect(self.toggle_system_info)
+        top_bar.addWidget(self.system_info_toggle)
         top_bar.addStretch()
 
         close_btn = QPushButton()
@@ -1661,12 +1672,20 @@ class LiquidGlassIsland(QWidget):
         self.source_rows_layout.setContentsMargins(0, 0, 0, 0)
         self.source_rows_layout.setSpacing(2)
         main_layout.addWidget(self.source_rows_container)
+        self.system_info_panel = SystemMonitorPanel(self)
+        self.system_info_panel.setVisible(False)
+        main_layout.addWidget(self.system_info_panel)
         self._volume_update_timer = QTimer(self)
         self._volume_update_timer.setSingleShot(True)
         self._volume_update_timer.setInterval(50)
         self._volume_update_timer.timeout.connect(self._apply_pending_volume)
         self._pending_volumes: dict[str, int] = {}
         self._apply_theme()
+
+    def toggle_system_info(self, enabled: bool) -> None:
+        self._system_info_enabled = enabled
+        self.system_info_panel.setVisible(enabled)
+        self._update_panel_height()
 
     @staticmethod
     def _format_media_time(seconds: float) -> str:
@@ -1830,7 +1849,14 @@ class LiquidGlassIsland(QWidget):
                 slider.setValue(source.volume)
                 value_label.setText(f"{source.volume}%")
 
-        panel_height = self._base_panel_height + len(ordered_sources) * self._source_row_height
+        self._update_panel_height()
+
+    def _update_panel_height(self) -> None:
+        panel_height = (
+            self._base_panel_height
+            + len(self._source_rows) * self._source_row_height
+            + (self._system_info_extra_height if self._system_info_enabled else 0)
+        )
         if panel_height != self.panel_height:
             self.panel_height = panel_height
             self.setFixedSize(self.panel_width, self.panel_height)
@@ -1854,6 +1880,27 @@ class LiquidGlassIsland(QWidget):
                 font: 700 8pt "Segoe UI";
             }}
             QPushButton:hover {{ background: {theme["button_background"]}; }}
+        """)
+        self.system_info_toggle.setStyleSheet(f"""
+            QCheckBox {{
+                color: {theme["button_text"]};
+                background: {theme["button_background"]};
+                border: 1px solid {theme["button_border"]};
+                border-radius: 12px;
+                padding: 2px 8px;
+                font: 700 8pt "Segoe UI";
+            }}
+            QCheckBox::indicator {{
+                width: 10px;
+                height: 10px;
+                border: 1px solid {theme["button_border"]};
+                border-radius: 3px;
+                background: rgba(0, 0, 0, 36);
+            }}
+            QCheckBox::indicator:checked {{
+                background: {theme["accent"]};
+                border-color: {theme["accent"]};
+            }}
         """)
         play_hover = QColor(*theme["accent_rgba"]).lighter(112).name()
         self.play_btn.setStyleSheet(f"""
@@ -2053,6 +2100,7 @@ class LiquidGlassIsland(QWidget):
         self.visibility_timer.stop()
         self.media_timer.stop()
         self._volume_update_timer.stop()
+        self.system_info_panel.cleanup()
         self.media_worker.stop()
         self.audio_worker.stop()
 
@@ -2060,10 +2108,7 @@ class LiquidGlassIsland(QWidget):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     window = LiquidGlassIsland()
-    bottom_dock = BottomDockHUD(fullscreen_checker=window.is_fullscreen_game_active)
     app.aboutToQuit.connect(window.cleanup)
-    app.aboutToQuit.connect(bottom_dock.cleanup)
-    bottom_dock.show()
     if getattr(sys, "frozen", False):
         QTimer.singleShot(
             0,

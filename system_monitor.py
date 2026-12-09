@@ -1,0 +1,396 @@
+import logging
+import math
+import os
+import re
+import time
+import winreg
+
+import psutil
+import pywintypes
+import win32pdh
+from PyQt6.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QFont, QFontMetrics
+from PyQt6.QtWidgets import QFrame, QGridLayout, QLabel, QVBoxLayout, QWidget
+
+
+_LOGGER = logging.getLogger(__name__)
+_CPU_REGISTRY_PATH = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+_PERFLIB_ENGLISH_COUNTERS_PATH = (
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib\009"
+)
+_DISPLAY_ADAPTERS_REGISTRY_PATH = (
+    r"SYSTEM\CurrentControlSet\Control\Class"
+    r"\{4d36e968-e325-11ce-bfc1-08002be10318}"
+)
+
+
+def _localized_counter_name(english_name: str) -> str | None:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, _PERFLIB_ENGLISH_COUNTERS_PATH
+        ) as key:
+            counter_names = winreg.QueryValueEx(key, "Counter")[0]
+        counter_ids = {
+            counter_names[index + 1].casefold(): int(counter_names[index])
+            for index in range(0, len(counter_names) - 1, 2)
+            if counter_names[index].isdigit()
+        }
+        counter_id = counter_ids.get(english_name.casefold())
+        if counter_id is None:
+            _LOGGER.warning("PDH no tiene un índice para el contador %s.", english_name)
+            return None
+        return win32pdh.LookupPerfNameByIndex(None, counter_id)
+    except (OSError, pywintypes.error) as error:
+        _LOGGER.warning("No se pudo resolver el nombre PDH %s: %s", english_name, error)
+        return None
+
+
+class _GpuUsageReader:
+    _COUNTER_REFRESH_SECONDS = 15
+    _FAILURE_LOG_INTERVAL = 60
+
+    def __init__(self) -> None:
+        self._query = None
+        self._counters: list[tuple[str, object]] = []
+        self._refresh_at = 0.0
+        self._last_failure_log = 0.0
+        self._has_baseline = False
+
+    def read(self) -> float | None:
+        now = time.monotonic()
+        if now >= self._refresh_at:
+            self._refresh_counters(now)
+        if self._query is None:
+            return None
+
+        try:
+            win32pdh.CollectQueryData(self._query)
+        except pywintypes.error as error:
+            _LOGGER.warning("Falló la lectura de los contadores de GPU: %s", error)
+            self._close_query()
+            self._refresh_at = now + self._COUNTER_REFRESH_SECONDS
+            return None
+
+        if not self._has_baseline:
+            self._has_baseline = True
+            return None
+
+        engine_usage: dict[str, float] = {}
+        failed_counters = 0
+        for engine, counter in self._counters:
+            try:
+                _, usage = win32pdh.GetFormattedCounterValue(
+                    counter, win32pdh.PDH_FMT_DOUBLE
+                )
+            except pywintypes.error:
+                failed_counters += 1
+                continue
+            if isinstance(usage, (int, float)) and math.isfinite(usage):
+                engine_usage[engine] = engine_usage.get(engine, 0.0) + max(0.0, usage)
+
+        if failed_counters and now - self._last_failure_log >= self._FAILURE_LOG_INTERVAL:
+            _LOGGER.warning(
+                "No se pudieron leer %s contadores de motores GPU.",
+                failed_counters,
+            )
+            self._last_failure_log = now
+
+        if not engine_usage:
+            return None
+        return min(100.0, max(engine_usage.values()))
+
+    def _refresh_counters(self, now: float) -> None:
+        self._refresh_at = now + self._COUNTER_REFRESH_SECONDS
+        object_name = _localized_counter_name("GPU Engine")
+        counter_name = _localized_counter_name("Utilization Percentage")
+        if object_name is None or counter_name is None:
+            return
+
+        try:
+            available_counters, instances = win32pdh.EnumObjectItems(
+                None,
+                None,
+                object_name,
+                win32pdh.PERF_DETAIL_WIZARD,
+                0,
+            )
+            if counter_name.casefold() not in {
+                name.casefold() for name in available_counters
+            }:
+                _LOGGER.warning("Windows no ofrece utilización para los motores GPU.")
+                return
+            query = win32pdh.OpenQuery()
+        except pywintypes.error as error:
+            _LOGGER.warning("No se pudieron enumerar los motores GPU: %s", error)
+            return
+
+        counters: list[tuple[str, object]] = []
+        failed_counters = 0
+        for instance in instances:
+            try:
+                path = win32pdh.MakeCounterPath(
+                    (None, object_name, instance, None, 0, counter_name)
+                )
+                counter = win32pdh.AddCounter(query, path)
+            except pywintypes.error:
+                failed_counters += 1
+                continue
+            engine = re.sub(r"^pid_\d+_", "", instance, count=1)
+            counters.append((engine, counter))
+
+        if not counters:
+            win32pdh.CloseQuery(query)
+            _LOGGER.warning("No hay contadores activos para los motores GPU.")
+            return
+
+        previous_query = self._query
+        self._query = query
+        self._counters = counters
+        self._has_baseline = False
+        if previous_query is not None:
+            win32pdh.CloseQuery(previous_query)
+        if failed_counters:
+            _LOGGER.warning(
+                "No se pudieron registrar %s contadores de motores GPU.",
+                failed_counters,
+            )
+
+    def close(self) -> None:
+        self._close_query()
+
+    def _close_query(self) -> None:
+        if self._query is not None:
+            win32pdh.CloseQuery(self._query)
+            self._query = None
+            self._counters.clear()
+            self._has_baseline = False
+
+
+class _GpuUsageWorker(QObject):
+    usage_updated = pyqtSignal(object, arguments=["usage"])
+    finished = pyqtSignal(arguments=[])
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._reader = _GpuUsageReader()
+        self._timer = QTimer(self)
+        self._timer.setInterval(1500)
+        self._timer.timeout.connect(self._poll)
+
+    @pyqtSlot(bool)
+    def set_enabled(self, enabled: bool) -> None:
+        if enabled:
+            if not self._timer.isActive():
+                self._poll()
+                self._timer.start()
+        else:
+            self._timer.stop()
+
+    @pyqtSlot()
+    def _poll(self) -> None:
+        self.usage_updated.emit(self._reader.read())
+
+    @pyqtSlot()
+    def shutdown(self) -> None:
+        self._timer.stop()
+        self._reader.close()
+        self.finished.emit()
+
+
+def _read_cpu_name() -> str:
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _CPU_REGISTRY_PATH) as key:
+            return str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+    except OSError:
+        _LOGGER.warning("No se pudo leer el nombre del procesador del registro.")
+        return "CPU"
+
+
+def _read_gpu_names() -> list[str]:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, _DISPLAY_ADAPTERS_REGISTRY_PATH
+        ) as key:
+            subkey_count = winreg.QueryInfoKey(key)[0]
+            names = []
+            for index in range(subkey_count):
+                try:
+                    subkey_name = winreg.EnumKey(key, index)
+                    with winreg.OpenKey(key, subkey_name) as adapter_key:
+                        name = str(winreg.QueryValueEx(adapter_key, "DriverDesc")[0]).strip()
+                except OSError:
+                    continue
+                if name and name not in names and "microsoft basic" not in name.casefold():
+                    names.append(name)
+            return names
+    except OSError:
+        _LOGGER.warning("No se pudieron leer los adaptadores gráficos del registro.")
+        return []
+
+
+def _format_bytes(value: float) -> str:
+    size = float(value)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{size:.0f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def _format_uptime(boot_time: float) -> str:
+    total_minutes = max(0, int((time.time() - boot_time) // 60))
+    days, remaining_minutes = divmod(total_minutes, 24 * 60)
+    hours, minutes = divmod(remaining_minutes, 60)
+    if days:
+        return f"{days} d {hours} h"
+    if hours:
+        return f"{hours} h {minutes} min"
+    return f"{minutes} min"
+
+
+class SystemMonitorPanel(QFrame):
+    _gpu_monitoring_changed = pyqtSignal(bool, arguments=["enabled"])
+    _gpu_shutdown_requested = pyqtSignal(arguments=[])
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._system_drive = os.environ.get("SystemDrive", "C:").rstrip("\\/")
+        disk_metric_name = f"DISCO {self._system_drive}"
+        metric_names = ("CPU", "GPU", "MEMORIA", disk_metric_name, "RED", "ENCENDIDO")
+        self._disk_metric_name = disk_metric_name
+        self.setObjectName("systemMonitorPanel")
+        self.setFixedHeight(88)
+        self.setStyleSheet("""
+            QFrame#systemMonitorPanel {
+                background: rgba(255, 255, 255, 9);
+                border: 1px solid rgba(255, 255, 255, 22);
+                border-radius: 12px;
+            }
+        """)
+
+        layout = QGridLayout(self)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setHorizontalSpacing(12)
+        layout.setVerticalSpacing(4)
+        self.values: dict[str, QLabel] = {}
+
+        for index, name in enumerate(metric_names):
+            cell = QWidget(self)
+            cell_layout = QVBoxLayout(cell)
+            cell_layout.setContentsMargins(0, 0, 0, 0)
+            cell_layout.setSpacing(1)
+
+            title = QLabel(name, cell)
+            title.setFont(QFont("Segoe UI", 7, QFont.Weight.DemiBold))
+            title.setStyleSheet("color: rgba(220, 235, 250, 150); background: transparent;")
+            value = QLabel("—", cell)
+            value.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+            value.setStyleSheet("color: #F0F6FC; background: transparent;")
+            value.setMaximumWidth(145)
+            value.setMinimumWidth(0)
+            cell_layout.addWidget(title)
+            cell_layout.addWidget(value)
+            layout.addWidget(cell, index // 3, index % 3)
+            self.values[name] = value
+
+        self._cpu_name = _read_cpu_name()
+        self.values["CPU"].setToolTip(self._cpu_name)
+        gpu_names = _read_gpu_names()
+        self._gpu_names = "\n".join(gpu_names) or "No se detectó una GPU."
+        self._set_value("GPU", "Midiendo…")
+        self.values["GPU"].setToolTip(self._gpu_names)
+
+        self._gpu_thread = QThread(self)
+        self._gpu_worker = _GpuUsageWorker()
+        self._gpu_worker.moveToThread(self._gpu_thread)
+        self._gpu_monitoring_changed.connect(self._gpu_worker.set_enabled)
+        self._gpu_shutdown_requested.connect(self._gpu_worker.shutdown)
+        self._gpu_worker.usage_updated.connect(self._on_gpu_usage_updated)
+        self._gpu_worker.finished.connect(
+            self._gpu_thread.quit, Qt.ConnectionType.DirectConnection
+        )
+        self._gpu_thread.finished.connect(self._gpu_worker.deleteLater)
+        self._gpu_thread.start()
+
+        self._last_network = None
+        self._last_network_time = time.monotonic()
+        self._timer = QTimer(self)
+        self._timer.setInterval(1500)
+        self._timer.timeout.connect(self.refresh)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.refresh()
+        self._timer.start()
+        self._gpu_monitoring_changed.emit(True)
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        self._gpu_monitoring_changed.emit(False)
+        super().hideEvent(event)
+
+    @pyqtSlot(object)
+    def _on_gpu_usage_updated(self, usage: float | None) -> None:
+        if usage is None:
+            self._set_value("GPU", "N/D")
+            self.values["GPU"].setToolTip(
+                f"{self._gpu_names}\nNo hay contadores de uso GPU disponibles."
+            )
+            return
+        self._set_value("GPU", f"{usage:.0f}% uso")
+        self.values["GPU"].setToolTip(
+            f"{self._gpu_names}\nUso del motor gráfico más ocupado."
+        )
+
+    def _set_value(self, metric: str, text: str) -> None:
+        label = self.values[metric]
+        label.setText(
+            QFontMetrics(label.font()).elidedText(text, Qt.TextElideMode.ElideRight, 145)
+        )
+        label.setToolTip(text)
+
+    def refresh(self) -> None:
+        try:
+            cpu_usage = psutil.cpu_percent(interval=None)
+            memory = psutil.virtual_memory()
+            disk = psutil.disk_usage(f"{self._system_drive}\\")
+            network = psutil.net_io_counters()
+            boot_time = psutil.boot_time()
+        except (OSError, psutil.Error) as error:
+            _LOGGER.warning("No se pudieron actualizar las métricas del sistema: %s", error)
+            return
+
+        self._set_value("CPU", f"{cpu_usage:.0f}%")
+        self.values["CPU"].setToolTip(f"{self._cpu_name}\n{cpu_usage:.0f}%")
+        self._set_value(
+            "MEMORIA",
+            f"{_format_bytes(memory.used)} / {_format_bytes(memory.total)} ({memory.percent:.0f}%)",
+        )
+        self._set_value(
+            self._disk_metric_name,
+            f"{_format_bytes(disk.free)} libres ({disk.percent:.0f}% usado)"
+        )
+        self.values[self._disk_metric_name].setToolTip(
+            f"Usado: {_format_bytes(disk.used)} de {_format_bytes(disk.total)}"
+        )
+        self._set_value("ENCENDIDO", _format_uptime(boot_time))
+
+        now = time.monotonic()
+        elapsed = now - self._last_network_time
+        if network is not None and self._last_network is not None and elapsed > 0:
+            download_rate = max(0, network.bytes_recv - self._last_network.bytes_recv) / elapsed
+            upload_rate = max(0, network.bytes_sent - self._last_network.bytes_sent) / elapsed
+            self._set_value(
+                "RED",
+                f"↓ {_format_bytes(download_rate)}/s  ↑ {_format_bytes(upload_rate)}/s",
+            )
+        else:
+            self._set_value("RED", "Midiendo…")
+        self._last_network = network
+        self._last_network_time = now
+
+    def cleanup(self) -> None:
+        self._timer.stop()
+        if self._gpu_thread.isRunning():
+            self._gpu_shutdown_requested.emit()
+            self._gpu_thread.wait()
