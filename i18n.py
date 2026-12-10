@@ -1,0 +1,64 @@
+from PyQt6.QtCore import QLocale
+
+
+_TRANSLATIONS = {
+    "es": {
+        "ARCTIC": "ÁRTICO",
+        "VIOLET": "VIOLETA",
+        "EMERALD": "ESMERALDA",
+        "AMBER": "ÁMBAR",
+        "PINK": "ROSA",
+        "NEON": "NEÓN",
+        "Change color theme": "Cambiar diseño de color",
+        "Show system information": "Mostrar información del sistema",
+        "Nothing playing": "Nada reproduciéndose",
+        "Ready to control media": "Listo para controlar medios",
+        "No title": "Sin título",
+        "Unknown": "Desconocido",
+        "Windows": "Windows",
+        "General Windows volume": "Volumen general de Windows",
+        "Volume of {name}": "Volumen de {name}",
+        "Windows did not respond to media controls; retrying.": "Windows no respondió a los controles multimedia; reintentando.",
+        "Could not start media controls: {error}": "No se pudo iniciar el control multimedia: {error}",
+        "Media connection lost: {error}": "Se perdió la conexión multimedia: {error}",
+        "No active audio session for {source}.": "No hay una sesión activa de audio para {source}.",
+        "Windows did not detect an audio output device.": "Windows no detecta un dispositivo de salida de audio.",
+        "Could not start Core Audio: {error}": "No se pudo iniciar Core Audio: {error}",
+        "Error querying volume: {error}": "Error al consultar el volumen: {error}",
+        "CPU": "CPU",
+        "GPU": "GPU",
+        "MEMORY": "MEMORIA",
+        "DISK {drive}": "DISCO {drive}",
+        "NETWORK": "RED",
+        "UPTIME": "ENCENDIDO",
+        "Measuring…": "Midiendo…",
+        "N/A": "N/D",
+        "{usage:.0f}% usage": "{usage:.0f}% uso",
+        "No GPU detected.": "No se detectó una GPU.",
+        "No GPU usage counters are available.": "No hay contadores de uso GPU disponibles.",
+        "Usage of the busiest graphics engine.": "Uso del motor gráfico más ocupado.",
+        "GPU usage is unavailable.": "Uso de GPU no disponible.",
+        "Temperature sensor unavailable": "Sensor de temperatura no disponible",
+        "Temperature: {temperature:.0f}°C": "Temperatura: {temperature:.0f}°C",
+        "{free} free ({percent:.0f}% used)": "{free} libres ({percent:.0f}% usado)",
+        "Used: {used} of {total}": "Usado: {used} de {total}",
+        "{days} d {hours} h": "{days} d {hours} h",
+        "{hours} h {minutes} min": "{hours} h {minutes} min",
+        "{minutes} min": "{minutes} min",
+    }
+}
+
+
+def detect_language(locale_name: str | None = None) -> str:
+    """Return the supported language matching a Qt locale, defaulting to English."""
+    system_locale = locale_name if locale_name is not None else QLocale.system().name()
+    language = system_locale.replace("-", "_").split("_", 1)[0].lower()
+    return language if language in {"en", *_TRANSLATIONS} else "en"
+
+
+LANGUAGE = detect_language()
+
+
+def tr(message: str, **values: object) -> str:
+    translated = _TRANSLATIONS.get(LANGUAGE, {}).get(message, message)
+    return translated.format(**values) if values else translated

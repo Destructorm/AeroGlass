@@ -58,10 +58,11 @@ import win32api
 import win32con
 import win32gui
 
+from i18n import tr
 from system_monitor import SystemMonitorPanel
 
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 GITHUB_REPO = "Destructorm/App-HUD-Win"
 MAX_UPDATE_SIZE = 200 * 1024 * 1024
 
@@ -646,13 +647,13 @@ class PersistentMediaWorker:
             self._ready = (ready_line == "READY")
             if not self._ready:
                 self.signals.failed.emit(
-                    "Windows no respondió a los controles multimedia; reintentando."
+                    tr("Windows did not respond to media controls; retrying.")
                 )
                 self._kill_process()
             return self._ready
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             self._kill_process()
-            self.signals.failed.emit(f"No se pudo iniciar el control multimedia: {exc}")
+            self.signals.failed.emit(tr("Could not start media controls: {error}", error=exc))
             return False
 
     def _kill_process(self) -> None:
@@ -732,7 +733,7 @@ class PersistentMediaWorker:
                     thumb_b64,
                 )
             except (OSError, ValueError, TypeError, AssertionError, subprocess.SubprocessError) as exc:
-                self.signals.failed.emit(f"Se perdió la conexión multimedia: {exc}")
+                self.signals.failed.emit(tr("Media connection lost: {error}", error=exc))
                 self._kill_process()
 
         self._kill_process()
@@ -1068,7 +1069,7 @@ class AudioVolumeWorker:
         sources = cls._get_active_source_sessions()
         sessions = sources.get(source_id, ("", []))[1]
         if not sessions:
-            raise RuntimeError(f"No hay una sesión activa de audio para {source_id}.")
+            raise RuntimeError(tr("No active audio session for {source}.", source=source_id))
         for session, _ in sessions:
             session.SimpleAudioVolume.SetMasterVolume(value / 100.0, None)
 
@@ -1076,14 +1077,14 @@ class AudioVolumeWorker:
     def _get_endpoint_volume():
         speaker = AudioUtilities.GetSpeakers()
         if speaker is None:
-            raise RuntimeError("Windows no detecta un dispositivo de salida de audio.")
+            raise RuntimeError(tr("Windows did not detect an audio output device."))
         return speaker.EndpointVolume
 
     def _run(self) -> None:
         try:
             comtypes.CoInitialize()
         except Exception as exc:
-            self.signals.failed.emit(f"No se pudo iniciar Core Audio: {exc}")
+            self.signals.failed.emit(tr("Could not start Core Audio: {error}", error=exc))
             return
 
         try:
@@ -1108,7 +1109,7 @@ class AudioVolumeWorker:
                     self.signals.updated.emit(system_volume, self._get_active_sources())
                     self._last_error = ""
                 except Exception as exc:
-                    message = f"Error al consultar el volumen: {exc}"
+                    message = tr("Error querying volume: {error}", error=exc)
                     if message != self._last_error:
                         self.signals.failed.emit(message)
                         self._last_error = message
@@ -1119,7 +1120,7 @@ class AudioVolumeWorker:
 class LiquidGlassIsland(QWidget):
     THEMES = (
         {
-            "name": "ÁRTICO",
+            "name": "ARCTIC",
             "accent": "#87D9FF",
             "accent_rgba": (135, 217, 255, 240),
             "panel": (7, 12, 20, 232),
@@ -1130,7 +1131,7 @@ class LiquidGlassIsland(QWidget):
             "button_border": "rgba(255, 255, 255, 50)",
         },
         {
-            "name": "VIOLETA",
+            "name": "VIOLET",
             "accent": "#CC8BFF",
             "accent_rgba": (204, 139, 255, 245),
             "panel": (14, 8, 24, 232),
@@ -1141,7 +1142,7 @@ class LiquidGlassIsland(QWidget):
             "button_border": "rgba(208, 170, 255, 120)",
         },
         {
-            "name": "ESMERALDA",
+            "name": "EMERALD",
             "accent": "#69E8B4",
             "accent_rgba": (105, 232, 180, 245),
             "panel": (5, 19, 16, 232),
@@ -1152,7 +1153,7 @@ class LiquidGlassIsland(QWidget):
             "button_border": "rgba(145, 255, 205, 110)",
         },
         {
-            "name": "ÁMBAR",
+            "name": "AMBER",
             "accent": "#FFC468",
             "accent_rgba": (255, 196, 104, 245),
             "panel": (22, 15, 7, 232),
@@ -1163,7 +1164,7 @@ class LiquidGlassIsland(QWidget):
             "button_border": "rgba(255, 210, 135, 112)",
         },
         {
-            "name": "ROSA",
+            "name": "PINK",
             "accent": "#FF81AE",
             "accent_rgba": (255, 129, 174, 245),
             "panel": (24, 8, 16, 232),
@@ -1174,7 +1175,7 @@ class LiquidGlassIsland(QWidget):
             "button_border": "rgba(255, 165, 195, 115)",
         },
         {
-            "name": "NEÓN",
+            "name": "NEON",
             "accent": "#C78BFF",
             "accent_rgba": (204, 139, 255, 245),
             "panel": (12, 7, 22, 238),
@@ -1527,12 +1528,12 @@ class LiquidGlassIsland(QWidget):
         self.theme_btn.setFixedSize(88, 24)
         self.theme_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.theme_btn.setToolTip("Cambiar diseño de color")
+        self.theme_btn.setToolTip(tr("Change color theme"))
         self.theme_btn.clicked.connect(self.toggle_theme)
         top_bar.addWidget(self.theme_btn)
 
         self.system_info_toggle = QCheckBox("PC")
-        self.system_info_toggle.setToolTip("Mostrar información del sistema")
+        self.system_info_toggle.setToolTip(tr("Show system information"))
         self.system_info_toggle.setFixedHeight(24)
         self.system_info_toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.system_info_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1576,11 +1577,11 @@ class LiquidGlassIsland(QWidget):
         info_layout.setSpacing(2)
         info_layout.addStretch()
 
-        self.title_label = QLabel("Nada reproduciéndose")
+        self.title_label = QLabel(tr("Nothing playing"))
         self.title_label.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
         self.title_label.setStyleSheet("color: white; background: transparent;")
 
-        self.artist_label = QLabel("Listo para controlar medios")
+        self.artist_label = QLabel(tr("Ready to control media"))
         self.artist_label.setFont(QFont("Segoe UI", 9))
         self.artist_label.setStyleSheet("color: rgba(255, 255, 255, 175); background: transparent;")
 
@@ -1664,7 +1665,7 @@ class LiquidGlassIsland(QWidget):
         main_layout.addLayout(timeline_row)
 
         self.system_volume_slider, self.system_volume_value = self._create_volume_row(
-            main_layout, "Windows"
+            main_layout, tr("Windows")
         )
         self.system_volume_slider.valueChanged.connect(self._queue_system_volume)
         self.source_rows_container = QWidget(self)
@@ -1809,7 +1810,7 @@ class LiquidGlassIsland(QWidget):
     def on_audio_updated(self, system_volume: int, sources: list[AudioSourceVolume]) -> None:
         self._updating_volume_sliders = True
         try:
-            self.system_volume_slider.setToolTip("Volumen general de Windows")
+            self.system_volume_slider.setToolTip(tr("General Windows volume"))
             if self.system_volume_slider.isSliderDown():
                 self.system_volume_value.setText(f"{self.system_volume_slider.value()}%")
             else:
@@ -1842,7 +1843,7 @@ class LiquidGlassIsland(QWidget):
         for source in ordered_sources:
             _, name_label, slider, value_label = self._source_rows[source.source_id]
             name_label.setText(source.name)
-            slider.setToolTip(f"Volumen de {source.name}")
+            slider.setToolTip(tr("Volume of {name}", name=source.name))
             if slider.isSliderDown():
                 value_label.setText(f"{slider.value()}%")
             else:
@@ -1870,7 +1871,7 @@ class LiquidGlassIsland(QWidget):
     def _apply_theme(self) -> None:
         theme = self.THEMES[self.theme_index]
         self.current_theme = theme
-        self.theme_btn.setText(theme["name"])
+        self.theme_btn.setText(tr(theme["name"]))
         self.theme_btn.setStyleSheet(f"""
             QPushButton {{
                 color: {theme["button_text"]};
@@ -2064,8 +2065,8 @@ class LiquidGlassIsland(QWidget):
     ) -> None:
         if not has_session or (not title and not artist):
             self._current_track_key = ""
-            self.title_label.setText("Nada reproduciéndose")
-            self.artist_label.setText("Listo para controlar medios")
+            self.title_label.setText(tr("Nothing playing"))
+            self.artist_label.setText(tr("Ready to control media"))
             self.is_playing = False
             self.wave_bar.reset()
             self.duration_label.setText("0:00")
@@ -2077,8 +2078,8 @@ class LiquidGlassIsland(QWidget):
         track_changed = track_key != self._current_track_key
         self._current_track_key = track_key
 
-        display_title = title if title else "Sin título"
-        display_artist = artist if artist else "Desconocido"
+        display_title = title if title else tr("No title")
+        display_artist = artist if artist else tr("Unknown")
         if len(display_title) > 30:
             display_title = display_title[:30] + "..."
         if len(display_artist) > 35:

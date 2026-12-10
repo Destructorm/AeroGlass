@@ -2,15 +2,21 @@ import logging
 import math
 import os
 import re
+import shutil
+import subprocess
 import time
 import winreg
 
 import psutil
+import pythoncom
 import pywintypes
 import win32pdh
+import win32com.client
 from PyQt6.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFont, QFontMetrics
 from PyQt6.QtWidgets import QFrame, QGridLayout, QLabel, QVBoxLayout, QWidget
+
+from i18n import tr
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -166,13 +172,171 @@ class _GpuUsageReader:
             self._has_baseline = False
 
 
+class _TemperatureReader:
+    _POLL_INTERVAL_SECONDS = 10
+    _MAX_TEMPERATURE_C = 125.0
+    _HARDWARE_MONITOR_NAMESPACES = (
+        "root\\LibreHardwareMonitor",
+        "root\\OpenHardwareMonitor",
+    )
+    _NVIDIA_SMI_PATHS = (
+        os.path.join(
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            "NVIDIA Corporation",
+            "NVSMI",
+            "nvidia-smi.exe",
+        ),
+        os.path.join(
+            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            "NVIDIA Corporation",
+            "NVSMI",
+            "nvidia-smi.exe",
+        ),
+    )
+
+    def __init__(self) -> None:
+        self._next_poll = 0.0
+        self._cpu_temperature: float | None = None
+        self._gpu_temperature: float | None = None
+
+    def read(self) -> tuple[float | None, float | None]:
+        now = time.monotonic()
+        if now >= self._next_poll:
+            self._next_poll = now + self._POLL_INTERVAL_SECONDS
+            self._cpu_temperature, self._gpu_temperature = self._read_temperatures()
+        return self._cpu_temperature, self._gpu_temperature
+
+    def _read_temperatures(self) -> tuple[float | None, float | None]:
+        cpu_values: list[float] = []
+        gpu_values: list[float] = []
+        locator = None
+        com_initialized = False
+        try:
+            pythoncom.CoInitialize()
+            com_initialized = True
+            locator = win32com.client.Dispatch("WbemScripting.SWbemLocator")
+            for namespace in self._HARDWARE_MONITOR_NAMESPACES:
+                try:
+                    service = locator.ConnectServer(".", namespace)
+                    sensors = service.ExecQuery(
+                        "SELECT Name, Parent, Value FROM Sensor "
+                        "WHERE SensorType='Temperature'"
+                    )
+                    for sensor in sensors:
+                        try:
+                            name = str(sensor.Name)
+                            parent = str(sensor.Parent)
+                            temperature = float(sensor.Value)
+                        except (AttributeError, TypeError, ValueError):
+                            continue
+                        if not math.isfinite(temperature) or not (
+                            0 <= temperature <= self._MAX_TEMPERATURE_C
+                        ):
+                            continue
+
+                        sensor_identity = f"{parent} {name}".casefold()
+                        if "gpu" in sensor_identity:
+                            gpu_values.append(temperature)
+                        elif "cpu" in sensor_identity:
+                            cpu_values.append(temperature)
+                except pythoncom.com_error as error:
+                    _LOGGER.debug(
+                        "No se pudo consultar el proveedor térmico %s: %s",
+                        namespace,
+                        error,
+                    )
+
+            if not cpu_values:
+                cpu_values.extend(self._read_acpi_cpu_temperatures(locator))
+        except pythoncom.com_error as error:
+            _LOGGER.debug("No se pudieron consultar sensores térmicos WMI: %s", error)
+        finally:
+            if com_initialized:
+                pythoncom.CoUninitialize()
+
+        if not gpu_values:
+            gpu_temperature = self._read_nvidia_temperature()
+            if gpu_temperature is not None:
+                gpu_values.append(gpu_temperature)
+
+        return (
+            max(cpu_values) if cpu_values else None,
+            max(gpu_values) if gpu_values else None,
+        )
+
+    def _read_acpi_cpu_temperatures(self, locator: object) -> list[float]:
+        try:
+            service = locator.ConnectServer(".", "root\\wmi")
+            zones = service.ExecQuery(
+                "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature"
+            )
+        except pythoncom.com_error as error:
+            _LOGGER.debug("No se pudieron consultar las zonas térmicas ACPI: %s", error)
+            return []
+
+        temperatures = []
+        try:
+            for zone in zones:
+                try:
+                    temperature = float(zone.CurrentTemperature) / 10 - 273.15
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                if math.isfinite(temperature) and 0 <= temperature <= self._MAX_TEMPERATURE_C:
+                    temperatures.append(temperature)
+        except pythoncom.com_error as error:
+            _LOGGER.debug("Falló la lectura de las zonas térmicas ACPI: %s", error)
+        return temperatures
+
+    def _read_nvidia_temperature(self) -> float | None:
+        executable = shutil.which("nvidia-smi")
+        if executable is None:
+            executable = next(
+                (path for path in self._NVIDIA_SMI_PATHS if os.path.isfile(path)),
+                None,
+            )
+        if executable is None:
+            return None
+
+        try:
+            result = subprocess.run(
+                [
+                    executable,
+                    "--query-gpu=temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                text=True,
+                timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            _LOGGER.debug("No se pudo consultar nvidia-smi: %s", error)
+            return None
+        if result.returncode != 0:
+            _LOGGER.debug("nvidia-smi devolvió el código %s.", result.returncode)
+            return None
+
+        temperatures = []
+        for line in result.stdout.splitlines():
+            try:
+                temperature = float(line.strip())
+            except ValueError:
+                continue
+            if math.isfinite(temperature) and 0 <= temperature <= self._MAX_TEMPERATURE_C:
+                temperatures.append(temperature)
+        return max(temperatures) if temperatures else None
+
+
 class _GpuUsageWorker(QObject):
     usage_updated = pyqtSignal(object, arguments=["usage"])
+    temperatures_updated = pyqtSignal(object, object, arguments=["cpu", "gpu"])
     finished = pyqtSignal(arguments=[])
 
     def __init__(self) -> None:
         super().__init__()
         self._reader = _GpuUsageReader()
+        self._temperature_reader = _TemperatureReader()
         self._timer = QTimer(self)
         self._timer.setInterval(1500)
         self._timer.timeout.connect(self._poll)
@@ -189,6 +353,7 @@ class _GpuUsageWorker(QObject):
     @pyqtSlot()
     def _poll(self) -> None:
         self.usage_updated.emit(self._reader.read())
+        self.temperatures_updated.emit(*self._temperature_reader.read())
 
     @pyqtSlot()
     def shutdown(self) -> None:
@@ -242,10 +407,10 @@ def _format_uptime(boot_time: float) -> str:
     days, remaining_minutes = divmod(total_minutes, 24 * 60)
     hours, minutes = divmod(remaining_minutes, 60)
     if days:
-        return f"{days} d {hours} h"
+        return tr("{days} d {hours} h", days=days, hours=hours)
     if hours:
-        return f"{hours} h {minutes} min"
-    return f"{minutes} min"
+        return tr("{hours} h {minutes} min", hours=hours, minutes=minutes)
+    return tr("{minutes} min", minutes=minutes)
 
 
 class SystemMonitorPanel(QFrame):
@@ -255,9 +420,15 @@ class SystemMonitorPanel(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._system_drive = os.environ.get("SystemDrive", "C:").rstrip("\\/")
-        disk_metric_name = f"DISCO {self._system_drive}"
-        metric_names = ("CPU", "GPU", "MEMORIA", disk_metric_name, "RED", "ENCENDIDO")
-        self._disk_metric_name = disk_metric_name
+        metric_keys = ("CPU", "GPU", "MEMORY", "DISK", "NETWORK", "UPTIME")
+        metric_titles = {
+            "CPU": tr("CPU"),
+            "GPU": tr("GPU"),
+            "MEMORY": tr("MEMORY"),
+            "DISK": tr("DISK {drive}", drive=self._system_drive),
+            "NETWORK": tr("NETWORK"),
+            "UPTIME": tr("UPTIME"),
+        }
         self.setObjectName("systemMonitorPanel")
         self.setFixedHeight(88)
         self.setStyleSheet("""
@@ -274,13 +445,13 @@ class SystemMonitorPanel(QFrame):
         layout.setVerticalSpacing(4)
         self.values: dict[str, QLabel] = {}
 
-        for index, name in enumerate(metric_names):
+        for index, metric_key in enumerate(metric_keys):
             cell = QWidget(self)
             cell_layout = QVBoxLayout(cell)
             cell_layout.setContentsMargins(0, 0, 0, 0)
             cell_layout.setSpacing(1)
 
-            title = QLabel(name, cell)
+            title = QLabel(metric_titles[metric_key], cell)
             title.setFont(QFont("Segoe UI", 7, QFont.Weight.DemiBold))
             title.setStyleSheet("color: rgba(220, 235, 250, 150); background: transparent;")
             value = QLabel("—", cell)
@@ -291,13 +462,13 @@ class SystemMonitorPanel(QFrame):
             cell_layout.addWidget(title)
             cell_layout.addWidget(value)
             layout.addWidget(cell, index // 3, index % 3)
-            self.values[name] = value
+            self.values[metric_key] = value
 
         self._cpu_name = _read_cpu_name()
         self.values["CPU"].setToolTip(self._cpu_name)
         gpu_names = _read_gpu_names()
-        self._gpu_names = "\n".join(gpu_names) or "No se detectó una GPU."
-        self._set_value("GPU", "Midiendo…")
+        self._gpu_names = "\n".join(gpu_names) or tr("No GPU detected.")
+        self._set_value("GPU", tr("Measuring…"))
         self.values["GPU"].setToolTip(self._gpu_names)
 
         self._gpu_thread = QThread(self)
@@ -306,6 +477,7 @@ class SystemMonitorPanel(QFrame):
         self._gpu_monitoring_changed.connect(self._gpu_worker.set_enabled)
         self._gpu_shutdown_requested.connect(self._gpu_worker.shutdown)
         self._gpu_worker.usage_updated.connect(self._on_gpu_usage_updated)
+        self._gpu_worker.temperatures_updated.connect(self._on_temperatures_updated)
         self._gpu_worker.finished.connect(
             self._gpu_thread.quit, Qt.ConnectionType.DirectConnection
         )
@@ -314,6 +486,10 @@ class SystemMonitorPanel(QFrame):
 
         self._last_network = None
         self._last_network_time = time.monotonic()
+        self._cpu_usage: float | None = None
+        self._gpu_usage: float | None = None
+        self._cpu_temperature: float | None = None
+        self._gpu_temperature: float | None = None
         self._timer = QTimer(self)
         self._timer.setInterval(1500)
         self._timer.timeout.connect(self.refresh)
@@ -331,16 +507,57 @@ class SystemMonitorPanel(QFrame):
 
     @pyqtSlot(object)
     def _on_gpu_usage_updated(self, usage: float | None) -> None:
-        if usage is None:
-            self._set_value("GPU", "N/D")
-            self.values["GPU"].setToolTip(
-                f"{self._gpu_names}\nNo hay contadores de uso GPU disponibles."
-            )
+        self._gpu_usage = usage
+        self._update_usage_display("GPU", usage, self._gpu_temperature)
+        self._update_metric_tooltips()
+
+    @pyqtSlot(object, object)
+    def _on_temperatures_updated(
+        self, cpu_temperature: float | None, gpu_temperature: float | None
+    ) -> None:
+        self._cpu_temperature = cpu_temperature
+        self._gpu_temperature = gpu_temperature
+        self._update_usage_display("CPU", self._cpu_usage, cpu_temperature)
+        self._update_usage_display("GPU", self._gpu_usage, gpu_temperature)
+        self._update_metric_tooltips()
+
+    def _update_metric_tooltips(self) -> None:
+        cpu_details = [self._cpu_name]
+        if self._cpu_usage is not None:
+            cpu_details.append(f"{self._cpu_usage:.0f}%")
+        cpu_details.append(self._temperature_tooltip(self._cpu_temperature))
+        self.values["CPU"].setToolTip("\n".join(cpu_details))
+
+        gpu_details = [self._gpu_names]
+        if self._gpu_usage is None:
+            gpu_details.append(tr("GPU usage is unavailable."))
+        else:
+            gpu_details.append(tr("Usage of the busiest graphics engine."))
+        gpu_details.append(self._temperature_tooltip(self._gpu_temperature))
+        self.values["GPU"].setToolTip("\n".join(gpu_details))
+
+    @staticmethod
+    def _temperature_tooltip(temperature: float | None) -> str:
+        if temperature is None:
+            return tr("Temperature sensor unavailable")
+        return tr("Temperature: {temperature:.0f}°C", temperature=temperature)
+
+    def _update_usage_display(
+        self, metric: str, usage: float | None, temperature: float | None
+    ) -> None:
+        if usage is None and temperature is None:
+            self._set_value(metric, tr("N/A"))
             return
-        self._set_value("GPU", f"{usage:.0f}% uso")
-        self.values["GPU"].setToolTip(
-            f"{self._gpu_names}\nUso del motor gráfico más ocupado."
-        )
+        parts = []
+        if usage is not None:
+            parts.append(f"{usage:.0f}%")
+        else:
+            parts.append(tr("N/A"))
+        if temperature is not None:
+            parts.append(f"{temperature:.0f}°C")
+        else:
+            parts.append(f"{tr('N/A')}°C")
+        self._set_value(metric, " · ".join(parts))
 
     def _set_value(self, metric: str, text: str) -> None:
         label = self.values[metric]
@@ -360,20 +577,29 @@ class SystemMonitorPanel(QFrame):
             _LOGGER.warning("No se pudieron actualizar las métricas del sistema: %s", error)
             return
 
-        self._set_value("CPU", f"{cpu_usage:.0f}%")
-        self.values["CPU"].setToolTip(f"{self._cpu_name}\n{cpu_usage:.0f}%")
+        self._cpu_usage = cpu_usage
+        self._update_usage_display("CPU", cpu_usage, self._cpu_temperature)
+        self._update_metric_tooltips()
         self._set_value(
-            "MEMORIA",
+            "MEMORY",
             f"{_format_bytes(memory.used)} / {_format_bytes(memory.total)} ({memory.percent:.0f}%)",
         )
         self._set_value(
-            self._disk_metric_name,
-            f"{_format_bytes(disk.free)} libres ({disk.percent:.0f}% usado)"
+            "DISK",
+            tr(
+                "{free} free ({percent:.0f}% used)",
+                free=_format_bytes(disk.free),
+                percent=disk.percent,
+            ),
         )
-        self.values[self._disk_metric_name].setToolTip(
-            f"Usado: {_format_bytes(disk.used)} de {_format_bytes(disk.total)}"
+        self.values["DISK"].setToolTip(
+            tr(
+                "Used: {used} of {total}",
+                used=_format_bytes(disk.used),
+                total=_format_bytes(disk.total),
+            )
         )
-        self._set_value("ENCENDIDO", _format_uptime(boot_time))
+        self._set_value("UPTIME", _format_uptime(boot_time))
 
         now = time.monotonic()
         elapsed = now - self._last_network_time
@@ -381,11 +607,11 @@ class SystemMonitorPanel(QFrame):
             download_rate = max(0, network.bytes_recv - self._last_network.bytes_recv) / elapsed
             upload_rate = max(0, network.bytes_sent - self._last_network.bytes_sent) / elapsed
             self._set_value(
-                "RED",
+                "NETWORK",
                 f"↓ {_format_bytes(download_rate)}/s  ↑ {_format_bytes(upload_rate)}/s",
             )
         else:
-            self._set_value("RED", "Midiendo…")
+            self._set_value("NETWORK", tr("Measuring…"))
         self._last_network = network
         self._last_network_time = now
 
