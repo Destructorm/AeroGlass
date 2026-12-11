@@ -18,6 +18,7 @@
 
 - **Efecto cristal (*Acrylic Blur*):** Desenfoque translúcido nativo en Windows 11.
 - **Control multimedia:** Muestra la canción y el artista actuales con controles de reproducción.
+- **Cambio rápido de audio:** Selecciona la salida y la entrada de audio desde el botón superior, sin abrir la configuración de Windows.
 - **Ocultación inteligente:** Visible en el escritorio o al deslizar el ratón por el borde superior central; se oculta automáticamente al abrir juegos o apps a pantalla completa.
 - **Monitor del sistema:** Activa «PC» en el panel superior para consultar uso y temperatura de CPU/GPU, memoria, disco, red y tiempo de actividad. Las temperaturas se leen desde LibreHardwareMonitor/OpenHardwareMonitor; también se intenta ACPI para CPU y `nvidia-smi` para GPU NVIDIA. Si HWiNFO está abierto con *Shared Memory Support* habilitado, AeroGlass puede leer de ahí la temperatura de CPU sin iniciar HWiNFO. Si no hay sensores compatibles, se indica como no disponible.
 - **Ligero:** Ocupa solo 32MB de RAM (Win11) en uso.

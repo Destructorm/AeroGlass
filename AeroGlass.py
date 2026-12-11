@@ -14,10 +14,12 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
+from _ctypes import COMError
 import comtypes
 from pycaw.pycaw import AudioUtilities
+from pycaw.constants import DEVICE_STATE, EDataFlow, ERole
 from PyQt6.QtCore import (
     QEasingCurve,
     QObject,
@@ -32,6 +34,7 @@ from PyQt6.QtCore import (
     pyqtSignal,
 )
 from PyQt6.QtGui import (
+    QAction,
     QColor,
     QCursor,
     QFont,
@@ -49,6 +52,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QSlider,
     QVBoxLayout,
@@ -62,7 +66,7 @@ from i18n import tr
 from system_monitor import SystemMonitorPanel
 
 
-VERSION = "1.1.0"
+VERSION = "1.3.0"
 GITHUB_REPO = "Destructorm/App-HUD-Win"
 MAX_UPDATE_SIZE = 200 * 1024 * 1024
 
@@ -914,6 +918,13 @@ class WavyProgressBar(QWidget):
 
 
 @dataclass(frozen=True)
+class AudioEndpoint:
+    device_id: str
+    name: str
+    is_default: bool
+
+
+@dataclass(frozen=True)
 class AudioSourceVolume:
     source_id: str
     name: str
@@ -922,6 +933,16 @@ class AudioSourceVolume:
 
 class _AudioProcessLike(Protocol):
     def name(self) -> str: ...
+
+
+class _AudioEndpointLike(Protocol):
+    def GetId(self) -> str: ...
+
+
+class _AudioDeviceEnumeratorLike(Protocol):
+    def GetDefaultAudioEndpoint(
+        self, data_flow: int, role: int
+    ) -> _AudioEndpointLike: ...
 
 
 class _SimpleAudioVolumeLike(Protocol):
@@ -939,7 +960,9 @@ class _AudioSessionLike(Protocol):
 
 class AudioSignals(QObject):
     updated = pyqtSignal(int, object, arguments=["system_volume", "sources"])
+    devices_updated = pyqtSignal(object, object, arguments=["outputs", "inputs"])
     failed = pyqtSignal(str, arguments=["message"])
+    devices_failed = pyqtSignal(str, arguments=["message"])
 
 
 class AudioVolumeWorker:
@@ -985,11 +1008,20 @@ class AudioVolumeWorker:
 
     def __init__(self, signals: AudioSignals):
         self.signals = signals
-        self._commands: queue.Queue[tuple[str, int | None]] = queue.Queue()
+        self._commands: queue.Queue[tuple[str, int | str | None]] = queue.Queue()
         self._stop_event = threading.Event()
         self._last_error = ""
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def request_audio_devices(self) -> None:
+        self._commands.put(("devices", None))
+
+    def set_output_device(self, device_id: str) -> None:
+        self._commands.put(("output", device_id))
+
+    def set_input_device(self, device_id: str) -> None:
+        self._commands.put(("input", device_id))
 
     def set_system_volume(self, value: int) -> None:
         self._commands.put(("system", value))
@@ -1080,6 +1112,51 @@ class AudioVolumeWorker:
             raise RuntimeError(tr("Windows did not detect an audio output device."))
         return speaker.EndpointVolume
 
+    @staticmethod
+    def _get_audio_devices() -> tuple[list[AudioEndpoint], list[AudioEndpoint]]:
+        enumerator = cast(
+            _AudioDeviceEnumeratorLike,
+            AudioUtilities.GetDeviceEnumerator(),
+        )
+
+        def get_devices(data_flow: int) -> list[AudioEndpoint]:
+            try:
+                default_id = str(
+                    enumerator.GetDefaultAudioEndpoint(
+                        data_flow, ERole.eMultimedia.value
+                    ).GetId()
+                )
+            except COMError:
+                default_id = ""
+
+            devices = AudioUtilities.GetAllDevices(
+                data_flow=data_flow,
+                device_state=DEVICE_STATE.ACTIVE.value,
+            )
+            return sorted(
+                (
+                    AudioEndpoint(
+                        device_id=str(device.id),
+                        name=str(device.FriendlyName or device.id),
+                        is_default=str(device.id) == default_id,
+                    )
+                    for device in devices
+                ),
+                key=lambda device: (device.name.casefold(), device.device_id),
+            )
+
+        return (
+            get_devices(EDataFlow.eRender.value),
+            get_devices(EDataFlow.eCapture.value),
+        )
+
+    @staticmethod
+    def _set_default_audio_device(device_id: str) -> None:
+        AudioUtilities.SetDefaultDevice(
+            device_id,
+            roles=[ERole.eConsole, ERole.eMultimedia, ERole.eCommunications],
+        )
+
     def _run(self) -> None:
         try:
             comtypes.CoInitialize()
@@ -1098,10 +1175,17 @@ class AudioVolumeWorker:
                     break
 
                 try:
-                    if command == "system" and value is not None:
+                    if command == "system" and isinstance(value, int):
                         endpoint = self._get_endpoint_volume()
                         endpoint.SetMasterVolumeLevelScalar(value / 100.0, None)
-                    elif command.startswith("source:") and value is not None:
+                    elif command == "devices":
+                        self.signals.devices_updated.emit(*self._get_audio_devices())
+                        self._last_error = ""
+                        continue
+                    elif command in {"output", "input"} and isinstance(value, str):
+                        self._set_default_audio_device(value)
+                        self.signals.devices_updated.emit(*self._get_audio_devices())
+                    elif command.startswith("source:") and isinstance(value, int):
                         self._set_source_volume(command.removeprefix("source:"), value)
 
                     endpoint = self._get_endpoint_volume()
@@ -1109,10 +1193,15 @@ class AudioVolumeWorker:
                     self.signals.updated.emit(system_volume, self._get_active_sources())
                     self._last_error = ""
                 except Exception as exc:
-                    message = tr("Error querying volume: {error}", error=exc)
-                    if message != self._last_error:
-                        self.signals.failed.emit(message)
-                        self._last_error = message
+                    if command == "devices":
+                        self.signals.devices_failed.emit(
+                            tr("Could not load audio devices: {error}", error=exc)
+                        )
+                    else:
+                        message = tr("Error querying volume: {error}", error=exc)
+                        if message != self._last_error:
+                            self.signals.failed.emit(message)
+                            self._last_error = message
         finally:
             comtypes.CoUninitialize()
 
@@ -1211,6 +1300,8 @@ class LiquidGlassIsland(QWidget):
         self._updating_volume_sliders = False
         self._source_rows: dict[str, tuple[QWidget, QLabel, QSlider, QLabel]] = {}
         self._audio_source_order: tuple[str, ...] = ()
+        self._output_devices: list[AudioEndpoint] = []
+        self._input_devices: list[AudioEndpoint] = []
         self._volume_slider_style = ""
         self._system_info_enabled = False
         self.hide_counter = 0
@@ -1251,6 +1342,8 @@ class LiquidGlassIsland(QWidget):
         self.audio_signals = AudioSignals()
         self.audio_signals.updated.connect(self.on_audio_updated)
         self.audio_signals.failed.connect(self.on_audio_failed)
+        self.audio_signals.devices_updated.connect(self.on_audio_devices_updated)
+        self.audio_signals.devices_failed.connect(self.on_audio_devices_failed)
         self.audio_worker = AudioVolumeWorker(self.audio_signals)
 
     def _ensure_glass_setup(self) -> None:
@@ -1422,6 +1515,10 @@ class LiquidGlassIsland(QWidget):
         return (
             current_rect.adjusted(-16, -16, 16, 16).contains(pos)
             or target_rect.adjusted(-16, -16, 16, 16).contains(pos)
+            or (
+                self.audio_menu.isVisible()
+                and self.audio_menu.geometry().contains(pos)
+            )
         )
 
     def check_state(self) -> None:
@@ -1523,6 +1620,29 @@ class LiquidGlassIsland(QWidget):
             """)
             btn.clicked.connect(lambda checked, c=cmd: self._launch_shortcut(c))
             top_bar.addWidget(btn)
+
+        self.audio_btn = QPushButton()
+        self.audio_btn.setFixedSize(28, 28)
+        self.audio_btn.setIcon(make_vector_icon("sound", 15, icon_color, dpr=dpr))
+        self.audio_btn.setIconSize(QSize(15, 15))
+        self.audio_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.audio_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.audio_btn.setToolTip(tr("Audio devices"))
+        self.audio_btn.setAccessibleName(tr("Audio devices"))
+        self.audio_btn.setStyleSheet("""
+            QPushButton {
+                background: rgba(255, 255, 255, 20);
+                border: none;
+                border-radius: 14px;
+            }
+            QPushButton:hover {
+                background: rgba(255, 255, 255, 48);
+            }
+        """)
+        self.audio_btn.clicked.connect(self.show_audio_menu)
+        top_bar.addWidget(self.audio_btn)
+
+        self.audio_menu = QMenu(self)
 
         self.theme_btn = QPushButton()
         self.theme_btn.setFixedSize(88, 24)
@@ -1688,6 +1808,79 @@ class LiquidGlassIsland(QWidget):
         self.system_info_panel.setVisible(enabled)
         self._update_panel_height()
 
+    def show_audio_menu(self) -> None:
+        self._populate_audio_menu(tr("Searching for audio devices…"))
+        self.audio_menu.popup(
+            self.audio_btn.mapToGlobal(QPoint(0, self.audio_btn.height()))
+        )
+        self.audio_worker.request_audio_devices()
+
+    def _populate_audio_menu(self, error: str | None = None) -> None:
+        self.audio_menu.clear()
+        if error is not None:
+            self._add_disabled_audio_action(error)
+            return
+
+        self._add_audio_menu_heading("Output")
+        self._add_audio_device_actions(self._output_devices, "output")
+        self.audio_menu.addSeparator()
+        self._add_audio_menu_heading("Input")
+        self._add_audio_device_actions(self._input_devices, "input")
+
+    def _add_audio_menu_heading(self, text: str) -> None:
+        action = QAction(tr(text), self.audio_menu)
+        action.setEnabled(False)
+        font = action.font()
+        font.setBold(True)
+        action.setFont(font)
+        self.audio_menu.addAction(action)
+
+    def _add_disabled_audio_action(self, text: str) -> None:
+        action = QAction(text, self.audio_menu)
+        action.setEnabled(False)
+        self.audio_menu.addAction(action)
+
+    def _add_audio_device_actions(
+        self,
+        devices: list[AudioEndpoint],
+        direction: Literal["output", "input"],
+    ) -> None:
+        if not devices:
+            self._add_disabled_audio_action(tr("No active devices found"))
+            return
+
+        for device in devices:
+            action = QAction(device.name, self.audio_menu)
+            action.setCheckable(True)
+            action.setChecked(device.is_default)
+            action.setToolTip(device.device_id)
+            set_device = (
+                self.audio_worker.set_output_device
+                if direction == "output"
+                else self.audio_worker.set_input_device
+            )
+            action.triggered.connect(
+                lambda _, endpoint_id=device.device_id:
+                set_device(endpoint_id)
+            )
+            self.audio_menu.addAction(action)
+
+    def on_audio_devices_updated(
+        self,
+        outputs: list[AudioEndpoint],
+        inputs: list[AudioEndpoint],
+    ) -> None:
+        self._output_devices = outputs
+        self._input_devices = inputs
+        self.audio_btn.setToolTip(tr("Audio devices"))
+        if self.audio_menu.isVisible():
+            self._populate_audio_menu()
+
+    def on_audio_devices_failed(self, message: str) -> None:
+        self.audio_btn.setToolTip(message)
+        if self.audio_menu.isVisible():
+            self._populate_audio_menu(message)
+
     @staticmethod
     def _format_media_time(seconds: float) -> str:
         total_seconds = max(0, int(seconds)) if math.isfinite(seconds) else 0
@@ -1822,6 +2015,7 @@ class LiquidGlassIsland(QWidget):
 
     def on_audio_failed(self, message: str) -> None:
         self.system_volume_slider.setToolTip(message)
+        self.audio_btn.setToolTip(message)
         for _, _, slider, _ in self._source_rows.values():
             slider.setToolTip(message)
 
@@ -1871,6 +2065,33 @@ class LiquidGlassIsland(QWidget):
     def _apply_theme(self) -> None:
         theme = self.THEMES[self.theme_index]
         self.current_theme = theme
+        self.audio_menu.setStyleSheet(f"""
+            QMenu {{
+                color: {theme["button_text"]};
+                background: rgba(8, 13, 22, 248);
+                border: 1px solid {theme["button_border"]};
+                border-radius: 10px;
+                padding: 5px;
+            }}
+            QMenu::item {{
+                padding: 7px 24px 7px 10px;
+                border-radius: 6px;
+            }}
+            QMenu::item:selected {{
+                background: {theme["button_background"]};
+            }}
+            QMenu::item:checked {{
+                color: {theme["button_text"]};
+            }}
+            QMenu::item:disabled {{
+                color: rgba(240, 244, 250, 205);
+            }}
+            QMenu::separator {{
+                height: 1px;
+                background: rgba(255, 255, 255, 35);
+                margin: 4px 8px;
+            }}
+        """)
         self.theme_btn.setText(tr(theme["name"]))
         self.theme_btn.setStyleSheet(f"""
             QPushButton {{
