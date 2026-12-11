@@ -39,6 +39,7 @@ _TRANSLATIONS = {
         "Usage of the busiest graphics engine.": "Uso del motor gráfico más ocupado.",
         "GPU usage is unavailable.": "Uso de GPU no disponible.",
         "Temperature sensor unavailable": "Sensor de temperatura no disponible",
+        "CPU temperature sensor unavailable; a compatible sensor may be absent, require administrator privileges, or HWiNFO Shared Memory Support may be disabled.": "Sensor de temperatura de CPU no disponible; puede que no exista un sensor compatible, requiera permisos de administrador o que HWiNFO Shared Memory Support esté desactivado.",
         "Temperature: {temperature:.0f}°C": "Temperatura: {temperature:.0f}°C",
         "{free} free ({percent:.0f}% used)": "{free} libres ({percent:.0f}% usado)",
         "Used: {used} of {total}": "Usado: {used} de {total}",

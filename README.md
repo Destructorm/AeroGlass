@@ -19,7 +19,7 @@
 - **Efecto cristal (*Acrylic Blur*):** Desenfoque translúcido nativo en Windows 11.
 - **Control multimedia:** Muestra la canción y el artista actuales con controles de reproducción.
 - **Ocultación inteligente:** Visible en el escritorio o al deslizar el ratón por el borde superior central; se oculta automáticamente al abrir juegos o apps a pantalla completa.
-- **Monitor del sistema:** Activa «PC» en el panel superior para consultar uso y temperatura de CPU/GPU, memoria, disco, red y tiempo de actividad. Las temperaturas se leen desde LibreHardwareMonitor/OpenHardwareMonitor; también se intenta ACPI para CPU y `nvidia-smi` para GPU NVIDIA. Si no hay sensores compatibles, se indica como no disponible.
+- **Monitor del sistema:** Activa «PC» en el panel superior para consultar uso y temperatura de CPU/GPU, memoria, disco, red y tiempo de actividad. Las temperaturas se leen desde LibreHardwareMonitor/OpenHardwareMonitor; también se intenta ACPI para CPU y `nvidia-smi` para GPU NVIDIA. Si HWiNFO está abierto con *Shared Memory Support* habilitado, AeroGlass puede leer de ahí la temperatura de CPU sin iniciar HWiNFO. Si no hay sensores compatibles, se indica como no disponible.
 - **Ligero:** Ocupa solo 32MB de RAM (Win11) en uso.
 
 ## Idioma
@@ -27,6 +27,22 @@
 La interfaz detecta el idioma configurado en Windows al iniciar. Actualmente se
 traduce automáticamente al español o al inglés; si el idioma del sistema no es
 compatible, se muestra en inglés.
+
+## Licencias de terceros
+
+El lector integrado de temperaturas utiliza LibreHardwareMonitor 0.9.6,
+distribuido bajo MPL-2.0. El ejecutable incluye la licencia y los avisos de sus
+dependencias en `licenses/`; el código fuente del lector está en
+[`TemperatureReader/`](./TemperatureReader/) y el del proveedor en
+[LibreHardwareMonitor v0.9.6](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/v0.9.6).
+Si no se detecta la temperatura de CPU, AeroGlass puede solicitar elevación
+mediante UAC para iniciar el lector auxiliar; la aplicación principal sigue sin
+elevarse y el permiso se solicita como máximo una vez por ejecución. HWiNFO
+Shared Memory es una fuente opcional; AeroGlass no instala ni inicia HWiNFO. Si
+no se concede el permiso o no hay un sensor compatible en una fuente activa,
+la temperatura se indica como no disponible. Para compilar desde
+`AeroGlass.spec`, se requiere el SDK de .NET y
+se necesita el .NET Framework 4.7.2 o posterior en el sistema de destino.
 
 ## Uso
 

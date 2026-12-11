@@ -1,21 +1,30 @@
+import json
 import logging
 import math
 import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 import winreg
+from collections.abc import Iterable
+from typing import Protocol, cast
 
 import psutil
 import pythoncom
 import pywintypes
+import win32api
+import win32con
 import win32pdh
+import win32security
 import win32com.client
 from PyQt6.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFont, QFontMetrics
 from PyQt6.QtWidgets import QFrame, QGridLayout, QLabel, QVBoxLayout, QWidget
 
+from hwinfo_shared_memory import read_cpu_temperature as read_hwinfo_cpu_temperature
 from i18n import tr
 
 
@@ -28,6 +37,24 @@ _DISPLAY_ADAPTERS_REGISTRY_PATH = (
     r"SYSTEM\CurrentControlSet\Control\Class"
     r"\{4d36e968-e325-11ce-bfc1-08002be10318}"
 )
+
+
+class _WmiService(Protocol):
+    def ExecQuery(self, query: str) -> Iterable[object]: ...
+
+
+class _WmiLocator(Protocol):
+    def ConnectServer(self, server: str, namespace: str) -> _WmiService: ...
+
+
+class _WmiTemperatureSensor(Protocol):
+    Name: object
+    Parent: object
+    Value: float | int | str
+
+
+class _AcpiThermalZone(Protocol):
+    CurrentTemperature: float | int | str
 
 
 def _localized_counter_name(english_name: str) -> str | None:
@@ -198,6 +225,10 @@ class _TemperatureReader:
         self._next_poll = 0.0
         self._cpu_temperature: float | None = None
         self._gpu_temperature: float | None = None
+        self._elevation_attempted = False
+        self._elevated_reader_started = False
+        self._elevated_reader_dir: str | None = None
+        self._last_helper_error = ""
 
     def read(self) -> tuple[float | None, float | None]:
         now = time.monotonic()
@@ -209,50 +240,49 @@ class _TemperatureReader:
     def _read_temperatures(self) -> tuple[float | None, float | None]:
         cpu_values: list[float] = []
         gpu_values: list[float] = []
-        locator = None
+        if self._elevated_reader_started:
+            elevated_readings = self._read_elevated_temperatures()
+            bundled_cpu, bundled_gpu = (
+                elevated_readings if elevated_readings is not None else (None, None)
+            )
+        else:
+            bundled_cpu, bundled_gpu = self._read_bundled_temperatures()
+
+        if bundled_cpu is not None and not cpu_values:
+            cpu_values.append(bundled_cpu)
+        if bundled_gpu is not None:
+            gpu_values.append(bundled_gpu)
+
         com_initialized = False
-        try:
-            pythoncom.CoInitialize()
-            com_initialized = True
-            locator = win32com.client.Dispatch("WbemScripting.SWbemLocator")
-            for namespace in self._HARDWARE_MONITOR_NAMESPACES:
-                try:
-                    service = locator.ConnectServer(".", namespace)
-                    sensors = service.ExecQuery(
-                        "SELECT Name, Parent, Value FROM Sensor "
-                        "WHERE SensorType='Temperature'"
-                    )
-                    for sensor in sensors:
-                        try:
-                            name = str(sensor.Name)
-                            parent = str(sensor.Parent)
-                            temperature = float(sensor.Value)
-                        except (AttributeError, TypeError, ValueError):
-                            continue
-                        if not math.isfinite(temperature) or not (
-                            0 <= temperature <= self._MAX_TEMPERATURE_C
-                        ):
-                            continue
+        if not cpu_values or not gpu_values:
+            try:
+                pythoncom.CoInitialize()
+                com_initialized = True
+                wmi_cpu, wmi_gpu = self._read_wmi_temperatures()
+                if not cpu_values:
+                    cpu_values.extend(wmi_cpu)
+                if not gpu_values:
+                    gpu_values.extend(wmi_gpu)
+            except pythoncom.com_error as error:
+                _LOGGER.debug("No se pudieron consultar sensores térmicos WMI: %s", error)
+            finally:
+                if com_initialized:
+                    pythoncom.CoUninitialize()
 
-                        sensor_identity = f"{parent} {name}".casefold()
-                        if "gpu" in sensor_identity:
-                            gpu_values.append(temperature)
-                        elif "cpu" in sensor_identity:
-                            cpu_values.append(temperature)
-                except pythoncom.com_error as error:
-                    _LOGGER.debug(
-                        "No se pudo consultar el proveedor térmico %s: %s",
-                        namespace,
-                        error,
-                    )
+        if not cpu_values:
+            hwinfo_cpu = read_hwinfo_cpu_temperature()
+            if hwinfo_cpu is not None:
+                cpu_values.append(hwinfo_cpu)
 
-            if not cpu_values:
-                cpu_values.extend(self._read_acpi_cpu_temperatures(locator))
-        except pythoncom.com_error as error:
-            _LOGGER.debug("No se pudieron consultar sensores térmicos WMI: %s", error)
-        finally:
-            if com_initialized:
-                pythoncom.CoUninitialize()
+        if not cpu_values and not self._elevated_reader_started and not self._elevation_attempted:
+            if self._start_elevated_reader():
+                elevated_readings = self._wait_for_elevated_temperatures()
+                if elevated_readings is not None:
+                    elevated_cpu, elevated_gpu = elevated_readings
+                    if elevated_cpu is not None:
+                        cpu_values.append(elevated_cpu)
+                    if elevated_gpu is not None:
+                        gpu_values.append(elevated_gpu)
 
         if not gpu_values:
             gpu_temperature = self._read_nvidia_temperature()
@@ -264,7 +294,287 @@ class _TemperatureReader:
             max(gpu_values) if gpu_values else None,
         )
 
-    def _read_acpi_cpu_temperatures(self, locator: object) -> list[float]:
+    @staticmethod
+    def _reader_executable() -> str:
+        if getattr(sys, "frozen", False):
+            base_path = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+        else:
+            base_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build")
+        return os.path.join(
+            base_path, "temperature_reader", "AeroGlass.TemperatureReader.exe"
+        )
+
+    def _read_bundled_temperatures(self) -> tuple[float | None, float | None]:
+        executable = self._reader_executable()
+        if not os.path.isfile(executable):
+            return None, None
+
+        try:
+            result = subprocess.run(
+                [executable],
+                capture_output=True,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                text=True,
+                timeout=8,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            _LOGGER.debug("No se pudo consultar el lector de temperaturas integrado: %s", error)
+            return None, None
+        if result.returncode != 0:
+            _LOGGER.debug(
+                "El lector de temperaturas integrado devolvió el código %s: %s",
+                result.returncode,
+                result.stderr.strip(),
+            )
+            return None, None
+
+        try:
+            readings = json.loads(result.stdout)
+        except (json.JSONDecodeError, TypeError) as error:
+            _LOGGER.debug("Respuesta no válida del lector de temperaturas: %s", error)
+            return None, None
+        if not isinstance(readings, dict):
+            _LOGGER.debug("El lector de temperaturas devolvió un formato inesperado.")
+            return None, None
+
+        return (
+            self._validated_temperature(readings.get("cpu")),
+            self._validated_temperature(readings.get("gpu")),
+        )
+
+    def _start_elevated_reader(self) -> bool:
+        self._elevation_attempted = True
+        executable = self._reader_executable()
+        if not os.path.isfile(executable):
+            _LOGGER.warning("No está disponible el lector integrado de temperaturas.")
+            return False
+
+        try:
+            self._elevated_reader_dir = tempfile.mkdtemp(prefix="AeroGlass_sensors_")
+        except OSError as error:
+            _LOGGER.warning("No se pudo preparar el lector elevado de sensores: %s", error)
+            return False
+        try:
+            self._grant_elevated_reader_access(self._elevated_reader_dir)
+        except (OSError, pywintypes.error) as error:
+            _LOGGER.warning(
+                "No se pudo habilitar la lectura del resultado del sensor: %s", error
+            )
+            self._cleanup_elevated_reader_files()
+            return False
+        output_path = os.path.join(self._elevated_reader_dir, "readings.json")
+        stop_path = os.path.join(self._elevated_reader_dir, "stop")
+        arguments = subprocess.list2cmdline(
+            ["--monitor", output_path, stop_path, str(os.getpid())]
+        )
+        try:
+            result = win32api.ShellExecute(
+                0,
+                "runas",
+                executable,
+                arguments,
+                os.path.dirname(executable),
+                win32con.SW_HIDE,
+            )
+        except pywintypes.error as error:
+            if getattr(error, "winerror", None) == 1223:
+                _LOGGER.info("Se canceló el permiso para leer sensores de CPU.")
+            else:
+                _LOGGER.warning("No se pudo iniciar el lector elevado de sensores: %s", error)
+            self._cleanup_elevated_reader_files()
+            return False
+
+        if result <= 32:
+            _LOGGER.warning(
+                "Windows no pudo iniciar el lector elevado de sensores (código %s).",
+                result,
+            )
+            self._cleanup_elevated_reader_files()
+            return False
+
+        self._elevated_reader_started = True
+        return True
+
+    @staticmethod
+    def _grant_elevated_reader_access(directory: str) -> None:
+        token = win32security.OpenProcessToken(
+            win32api.GetCurrentProcess(), win32security.TOKEN_QUERY
+        )
+        try:
+            user_sid = win32security.GetTokenInformation(
+                token, win32security.TokenUser
+            )[0]
+        finally:
+            win32api.CloseHandle(token)
+
+        security = win32security.GetFileSecurity(
+            directory, win32security.DACL_SECURITY_INFORMATION
+        )
+        dacl = security.GetSecurityDescriptorDacl()
+        if dacl is None:
+            raise OSError("El directorio temporal no tiene una ACL de acceso.")
+
+        inheritance = (
+            win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE
+        )
+        dacl.AddAccessAllowedAceEx(
+            win32security.ACL_REVISION,
+            inheritance,
+            win32con.GENERIC_READ,
+            user_sid,
+        )
+        security.SetSecurityDescriptorDacl(1, dacl, 0)
+        win32security.SetFileSecurity(
+            directory, win32security.DACL_SECURITY_INFORMATION, security
+        )
+
+    def _wait_for_elevated_temperatures(
+        self, timeout: float = 20.0
+    ) -> tuple[float | None, float | None] | None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            readings = self._read_elevated_temperatures()
+            if readings is not None:
+                return readings
+            time.sleep(0.2)
+        _LOGGER.warning("El lector elevado de sensores no respondió a tiempo.")
+        return None
+
+    def _read_elevated_temperatures(
+        self,
+    ) -> tuple[float | None, float | None] | None:
+        if self._elevated_reader_dir is None:
+            return None
+        output_path = os.path.join(self._elevated_reader_dir, "readings.json")
+        try:
+            with open(output_path, encoding="utf-8") as readings_file:
+                readings = json.load(readings_file)
+        except (OSError, json.JSONDecodeError) as error:
+            _LOGGER.debug("Aún no hay datos del lector elevado: %s", error)
+            return None
+
+        if not isinstance(readings, dict):
+            _LOGGER.warning("El lector elevado devolvió un formato inesperado.")
+            return None
+
+        timestamp = readings.get("timestamp")
+        if not isinstance(timestamp, (int, float)) or not math.isfinite(float(timestamp)):
+            _LOGGER.warning("El lector elevado no incluyó una marca temporal válida.")
+            return None
+        age_seconds = time.time() - float(timestamp)
+        if age_seconds > 30 or age_seconds < -5:
+            _LOGGER.debug("Se descartaron datos térmicos elevados caducados.")
+            return None
+
+        helper_error = readings.get("error")
+        if isinstance(helper_error, str) and helper_error != self._last_helper_error:
+            _LOGGER.warning("Error del lector elevado de sensores: %s", helper_error)
+            self._last_helper_error = helper_error
+        elif not helper_error:
+            self._last_helper_error = ""
+
+        return (
+            self._validated_temperature(readings.get("cpu")),
+            self._validated_temperature(readings.get("gpu")),
+        )
+
+    def close(self) -> None:
+        if self._elevated_reader_dir is None:
+            return
+
+        if self._elevated_reader_started:
+            stop_path = os.path.join(self._elevated_reader_dir, "stop")
+            try:
+                with open(stop_path, "w", encoding="utf-8"):
+                    pass
+            except OSError as error:
+                _LOGGER.warning("No se pudo solicitar el cierre del lector elevado: %s", error)
+
+            acknowledgment = stop_path + ".ack"
+            deadline = time.monotonic() + 3
+            while not os.path.isfile(acknowledgment) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if not os.path.isfile(acknowledgment):
+                _LOGGER.warning(
+                    "El lector elevado no confirmó su cierre; dejará que termine al cerrar AeroGlass."
+                )
+            return
+
+        self._cleanup_elevated_reader_files()
+
+    def _cleanup_elevated_reader_files(self) -> None:
+        directory = self._elevated_reader_dir
+        if directory is None:
+            return
+        for filename in ("readings.json", "readings.json.tmp", "stop", "stop.ack"):
+            try:
+                os.remove(os.path.join(directory, filename))
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                _LOGGER.debug("No se pudo eliminar el archivo temporal de sensores: %s", error)
+        try:
+            os.rmdir(directory)
+        except OSError as error:
+            _LOGGER.debug("No se pudo quitar el directorio temporal de sensores: %s", error)
+        self._elevated_reader_dir = None
+
+    @classmethod
+    def _validated_temperature(cls, value: object) -> float | None:
+        if not isinstance(value, (int, float)):
+            return None
+        temperature = float(value)
+        if not math.isfinite(temperature) or not (
+            5 <= temperature <= cls._MAX_TEMPERATURE_C
+        ):
+            return None
+        return temperature
+
+    def _read_wmi_temperatures(self) -> tuple[list[float], list[float]]:
+        cpu_values: list[float] = []
+        gpu_values: list[float] = []
+        locator = cast(
+            _WmiLocator,
+            win32com.client.Dispatch("WbemScripting.SWbemLocator"),
+        )
+        for namespace in self._HARDWARE_MONITOR_NAMESPACES:
+            try:
+                service = locator.ConnectServer(".", namespace)
+                sensors = service.ExecQuery(
+                    "SELECT Name, Parent, Value FROM Sensor "
+                    "WHERE SensorType='Temperature'"
+                )
+                for sensor in sensors:
+                    try:
+                        sensor = cast(_WmiTemperatureSensor, sensor)
+                        name = str(sensor.Name)
+                        parent = str(sensor.Parent)
+                        temperature = float(sensor.Value)
+                    except (AttributeError, TypeError, ValueError):
+                        continue
+                    if not math.isfinite(temperature) or not (
+                        5 <= temperature <= self._MAX_TEMPERATURE_C
+                    ):
+                        continue
+
+                    sensor_identity = f"{parent} {name}".casefold()
+                    if "gpu" in sensor_identity:
+                        gpu_values.append(temperature)
+                    elif "cpu" in sensor_identity:
+                        cpu_values.append(temperature)
+            except pythoncom.com_error as error:
+                _LOGGER.debug(
+                    "No se pudo consultar el proveedor térmico %s: %s",
+                    namespace,
+                    error,
+                )
+
+        if not cpu_values:
+            cpu_values.extend(self._read_acpi_cpu_temperatures(locator))
+        return cpu_values, gpu_values
+
+    def _read_acpi_cpu_temperatures(self, locator: _WmiLocator) -> list[float]:
         try:
             service = locator.ConnectServer(".", "root\\wmi")
             zones = service.ExecQuery(
@@ -278,10 +588,11 @@ class _TemperatureReader:
         try:
             for zone in zones:
                 try:
+                    zone = cast(_AcpiThermalZone, zone)
                     temperature = float(zone.CurrentTemperature) / 10 - 273.15
                 except (AttributeError, TypeError, ValueError):
                     continue
-                if math.isfinite(temperature) and 0 <= temperature <= self._MAX_TEMPERATURE_C:
+                if math.isfinite(temperature) and 5 <= temperature <= self._MAX_TEMPERATURE_C:
                     temperatures.append(temperature)
         except pythoncom.com_error as error:
             _LOGGER.debug("Falló la lectura de las zonas térmicas ACPI: %s", error)
@@ -323,22 +634,20 @@ class _TemperatureReader:
                 temperature = float(line.strip())
             except ValueError:
                 continue
-            if math.isfinite(temperature) and 0 <= temperature <= self._MAX_TEMPERATURE_C:
+            if math.isfinite(temperature) and 5 <= temperature <= self._MAX_TEMPERATURE_C:
                 temperatures.append(temperature)
         return max(temperatures) if temperatures else None
 
 
 class _GpuUsageWorker(QObject):
     usage_updated = pyqtSignal(object, arguments=["usage"])
-    temperatures_updated = pyqtSignal(object, object, arguments=["cpu", "gpu"])
     finished = pyqtSignal(arguments=[])
 
     def __init__(self) -> None:
         super().__init__()
         self._reader = _GpuUsageReader()
-        self._temperature_reader = _TemperatureReader()
         self._timer = QTimer(self)
-        self._timer.setInterval(1500)
+        self._timer.setInterval(500)
         self._timer.timeout.connect(self._poll)
 
     @pyqtSlot(bool)
@@ -353,7 +662,37 @@ class _GpuUsageWorker(QObject):
     @pyqtSlot()
     def _poll(self) -> None:
         self.usage_updated.emit(self._reader.read())
-        self.temperatures_updated.emit(*self._temperature_reader.read())
+
+    @pyqtSlot()
+    def shutdown(self) -> None:
+        self._timer.stop()
+        self._reader.close()
+        self.finished.emit()
+
+
+class _TemperatureWorker(QObject):
+    temperatures_updated = pyqtSignal(object, object, arguments=["cpu", "gpu"])
+    finished = pyqtSignal(arguments=[])
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._reader = _TemperatureReader()
+        self._timer = QTimer(self)
+        self._timer.setInterval(int(self._reader._POLL_INTERVAL_SECONDS * 1000))
+        self._timer.timeout.connect(self._poll)
+
+    @pyqtSlot(bool)
+    def set_enabled(self, enabled: bool) -> None:
+        if enabled:
+            if not self._timer.isActive():
+                self._poll()
+                self._timer.start()
+        else:
+            self._timer.stop()
+
+    @pyqtSlot()
+    def _poll(self) -> None:
+        self.temperatures_updated.emit(*self._reader.read())
 
     @pyqtSlot()
     def shutdown(self) -> None:
@@ -416,6 +755,8 @@ def _format_uptime(boot_time: float) -> str:
 class SystemMonitorPanel(QFrame):
     _gpu_monitoring_changed = pyqtSignal(bool, arguments=["enabled"])
     _gpu_shutdown_requested = pyqtSignal(arguments=[])
+    _temperature_monitoring_changed = pyqtSignal(bool, arguments=["enabled"])
+    _temperature_shutdown_requested = pyqtSignal(arguments=[])
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -477,12 +818,23 @@ class SystemMonitorPanel(QFrame):
         self._gpu_monitoring_changed.connect(self._gpu_worker.set_enabled)
         self._gpu_shutdown_requested.connect(self._gpu_worker.shutdown)
         self._gpu_worker.usage_updated.connect(self._on_gpu_usage_updated)
-        self._gpu_worker.temperatures_updated.connect(self._on_temperatures_updated)
         self._gpu_worker.finished.connect(
             self._gpu_thread.quit, Qt.ConnectionType.DirectConnection
         )
         self._gpu_thread.finished.connect(self._gpu_worker.deleteLater)
         self._gpu_thread.start()
+
+        self._temperature_thread = QThread(self)
+        self._temperature_worker = _TemperatureWorker()
+        self._temperature_worker.moveToThread(self._temperature_thread)
+        self._temperature_monitoring_changed.connect(self._temperature_worker.set_enabled)
+        self._temperature_shutdown_requested.connect(self._temperature_worker.shutdown)
+        self._temperature_worker.temperatures_updated.connect(self._on_temperatures_updated)
+        self._temperature_worker.finished.connect(
+            self._temperature_thread.quit, Qt.ConnectionType.DirectConnection
+        )
+        self._temperature_thread.finished.connect(self._temperature_worker.deleteLater)
+        self._temperature_thread.start()
 
         self._last_network = None
         self._last_network_time = time.monotonic()
@@ -499,10 +851,12 @@ class SystemMonitorPanel(QFrame):
         self.refresh()
         self._timer.start()
         self._gpu_monitoring_changed.emit(True)
+        self._temperature_monitoring_changed.emit(True)
 
     def hideEvent(self, event) -> None:
         self._timer.stop()
         self._gpu_monitoring_changed.emit(False)
+        self._temperature_monitoring_changed.emit(False)
         super().hideEvent(event)
 
     @pyqtSlot(object)
@@ -525,7 +879,7 @@ class SystemMonitorPanel(QFrame):
         cpu_details = [self._cpu_name]
         if self._cpu_usage is not None:
             cpu_details.append(f"{self._cpu_usage:.0f}%")
-        cpu_details.append(self._temperature_tooltip(self._cpu_temperature))
+        cpu_details.append(self._temperature_tooltip(self._cpu_temperature, "CPU"))
         self.values["CPU"].setToolTip("\n".join(cpu_details))
 
         gpu_details = [self._gpu_names]
@@ -533,12 +887,16 @@ class SystemMonitorPanel(QFrame):
             gpu_details.append(tr("GPU usage is unavailable."))
         else:
             gpu_details.append(tr("Usage of the busiest graphics engine."))
-        gpu_details.append(self._temperature_tooltip(self._gpu_temperature))
+        gpu_details.append(self._temperature_tooltip(self._gpu_temperature, "GPU"))
         self.values["GPU"].setToolTip("\n".join(gpu_details))
 
     @staticmethod
-    def _temperature_tooltip(temperature: float | None) -> str:
+    def _temperature_tooltip(temperature: float | None, metric: str) -> str:
         if temperature is None:
+            if metric == "CPU":
+                return tr(
+                    "CPU temperature sensor unavailable; a compatible sensor may be absent, require administrator privileges, or HWiNFO Shared Memory Support may be disabled."
+                )
             return tr("Temperature sensor unavailable")
         return tr("Temperature: {temperature:.0f}°C", temperature=temperature)
 
@@ -620,3 +978,6 @@ class SystemMonitorPanel(QFrame):
         if self._gpu_thread.isRunning():
             self._gpu_shutdown_requested.emit()
             self._gpu_thread.wait()
+        if self._temperature_thread.isRunning():
+            self._temperature_shutdown_requested.emit()
+            self._temperature_thread.wait()
