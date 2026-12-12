@@ -80,7 +80,7 @@ class HWiNFOSharedMemoryTests(unittest.TestCase):
 
         self.assertIsNone(_parse_cpu_temperature(b"invalid"))
         self.assertIsNone(_parse_cpu_temperature(gpu_snapshot))
-        self.assertIsNone(_parse_cpu_temperature(invalid_offsets))
+        self.assertIsNone(_parse_cpu_temperature(bytes(invalid_offsets)))
 
 
 if __name__ == "__main__":

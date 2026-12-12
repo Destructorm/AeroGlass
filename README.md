@@ -18,9 +18,13 @@
 
 - **Efecto cristal (*Acrylic Blur*):** Desenfoque translúcido nativo en Windows 11.
 - **Control multimedia:** Muestra la canción y el artista actuales con controles de reproducción.
+- **Color adaptativo:** El botón de reproducción, la barra de progreso y los deslizadores de volumen se tiñen gradualmente con el color dominante de la carátula.
+- **Modo compacto:** Cuando no se reproduce música, el HUD se reduce a una píldora de una línea con la hora, el uso de CPU/GPU y la temperatura de CPU; al pasar el cursor vuelve a expandirse.
 - **Cambio rápido de audio:** Selecciona la salida y la entrada de audio desde el botón superior, sin abrir la configuración de Windows.
+- **Ajustes rápidos:** Con clic derecho se puede activar el inicio con Windows mediante una tarea programada, elegir las métricas visibles y ajustar la opacidad del cristal.
 - **Ocultación inteligente:** Visible en el escritorio o al deslizar el ratón por el borde superior central; se oculta automáticamente al abrir juegos o apps a pantalla completa.
 - **Monitor del sistema:** Activa «PC» en el panel superior para consultar uso y temperatura de CPU/GPU, memoria, disco, red y tiempo de actividad. Las temperaturas se leen desde LibreHardwareMonitor/OpenHardwareMonitor; también se intenta ACPI para CPU y `nvidia-smi` para GPU NVIDIA. Si HWiNFO está abierto con *Shared Memory Support* habilitado, AeroGlass puede leer de ahí la temperatura de CPU sin iniciar HWiNFO. Si no hay sensores compatibles, se indica como no disponible.
+- **Alertas de telemetría:** El texto de CPU cambia a amarillo desde 70 °C y a rojo desde 80 °C; para GPU, desde 75 °C y 85 °C. En ambas, el uso cambia a amarillo desde 70 % y a rojo desde 90 %.
 - **Ligero:** Ocupa solo 32MB de RAM (Win11) en uso.
 
 ## Idioma

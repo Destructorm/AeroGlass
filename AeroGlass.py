@@ -1,8 +1,10 @@
 import base64
+import binascii
 import ctypes
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import math
 import os
 import queue
@@ -14,6 +16,9 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import winreg
+from collections import Counter
+from functools import partial
 from typing import Literal, Protocol, cast
 
 from _ctypes import COMError
@@ -28,9 +33,11 @@ from PyQt6.QtCore import (
     QPropertyAnimation,
     QRect,
     QRectF,
+    QSettings,
     QSize,
     Qt,
     QTimer,
+    QVariantAnimation,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
@@ -39,6 +46,7 @@ from PyQt6.QtGui import (
     QCursor,
     QFont,
     QIcon,
+    QImage,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -52,11 +60,13 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QMenu,
     QPushButton,
     QSlider,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 import win32api
 import win32con
@@ -66,9 +76,38 @@ from i18n import tr
 from system_monitor import SystemMonitorPanel
 
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
+_STARTUP_TASK_NAME = "AeroGlass"
 GITHUB_REPO = "Destructorm/App-HUD-Win"
 MAX_UPDATE_SIZE = 200 * 1024 * 1024
+_LOGGER = logging.getLogger(__name__)
+
+
+def _dominant_art_color(image: QImage) -> QColor | None:
+    if image.isNull():
+        return None
+    sample = image.convertToFormat(QImage.Format.Format_RGB32).scaled(
+        24,
+        24,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    buckets: Counter[tuple[int, int, int]] = Counter()
+    for y in range(sample.height()):
+        for x in range(sample.width()):
+            color = sample.pixelColor(x, y)
+            if color.hsvSaturation() < 45 or color.lightness() < 24:
+                continue
+            bucket = (color.red() // 32, color.green() // 32, color.blue() // 32)
+            buckets[bucket] += 1
+    if not buckets:
+        return None
+    red, green, blue = max(buckets, key=lambda bucket: buckets[bucket])
+    return QColor(
+        min(255, red * 32 + 16),
+        min(255, green * 32 + 16),
+        min(255, blue * 32 + 16),
+    )
 
 # Constantes Win32 / DWM
 DWMWA_TRANSITIONS_FORCEDISABLED = 3
@@ -890,6 +929,7 @@ class WavyProgressBar(QWidget):
             self.update()
 
     def paintEvent(self, event):
+        del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -1289,6 +1329,9 @@ class LiquidGlassIsland(QWidget):
 
         self.panel_width = 500
         self.panel_height = 250
+        self._expanded_panel_width = self.panel_width
+        self._compact_panel_width = 372
+        self._compact_panel_height = 48
         self._base_panel_height = 222
         self._source_row_height = 28
         self._system_info_extra_height = 94
@@ -1296,6 +1339,8 @@ class LiquidGlassIsland(QWidget):
 
         self.is_expanded = False
         self.is_playing = False
+        self._compact_mode = True
+        self._compact_content_active = False
         self.theme_index = 0
         self._updating_volume_sliders = False
         self._source_rows: dict[str, tuple[QWidget, QLabel, QSlider, QLabel]] = {}
@@ -1308,7 +1353,47 @@ class LiquidGlassIsland(QWidget):
         self._triggered_by_hover = False
         self._glass_applied = False
         self._current_track_key = ""
+        self._album_art_color: QColor | None = None
+        self._active_accent_color = QColor(*self.THEMES[0]["accent_rgba"])
+        self.settings = QSettings("AeroGlass", "AeroGlass")
+        metric_setting = self.settings.value(
+            "visibleMetrics", list(SystemMonitorPanel.METRIC_KEYS)
+        )
+        if isinstance(metric_setting, str):
+            metric_setting = metric_setting.split(",")
+        if isinstance(metric_setting, (list, tuple, set)):
+            self._visible_metric_keys: set[str] = {
+                str(key)
+                for key in metric_setting
+                if str(key) in SystemMonitorPanel.METRIC_KEYS
+            }
+        else:
+            _LOGGER.warning("La preferencia de métricas no es válida; se usarán todas.")
+            self._visible_metric_keys = {
+                str(key) for key in SystemMonitorPanel.METRIC_KEYS
+            }
+        try:
+            opacity = int(self.settings.value("glassOpacity", 82))
+        except (TypeError, ValueError):
+            _LOGGER.warning("La preferencia de opacidad no es válida; se usará 82 %.")
+            opacity = 82
+        self._glass_opacity_percent = min(100, max(35, opacity))
+        self._glass_opacity = self._glass_opacity_percent / 100
+        self._settings_menu: QMenu | None = None
+        self._startup_action: QAction | None = None
         self.init_ui()
+        self._accent_animation = QVariantAnimation(self)
+        self._accent_animation.setDuration(600)
+        self._accent_animation.valueChanged.connect(self._on_accent_animation_value)
+        self._compact_geometry_animation = QPropertyAnimation(self, b"geometry", self)
+        self._compact_geometry_animation.finished.connect(
+            self._on_compact_geometry_animation_finished
+        )
+        self._compact_clock_timer = QTimer(self)
+        self._compact_clock_timer.setInterval(1000)
+        self._compact_clock_timer.timeout.connect(self._update_compact_clock)
+        self._install_settings_context_menu()
+        self._set_compact_content(True)
         self.update_screen_metrics()
         self.move(self.target_x, self.hidden_y)
 
@@ -1369,6 +1454,7 @@ class LiquidGlassIsland(QWidget):
         self.hidden_y = screen.y() - self.panel_height - 20
 
     def on_screen_geometry_changed(self, _geom: QRect) -> None:
+        del _geom
         self.update_screen_metrics()
         if self.is_expanded:
             self.move(self.target_x, self.shown_y)
@@ -1519,6 +1605,11 @@ class LiquidGlassIsland(QWidget):
                 self.audio_menu.isVisible()
                 and self.audio_menu.geometry().contains(pos)
             )
+            or (
+                self._settings_menu is not None
+                and self._settings_menu.isVisible()
+                and self._settings_menu.geometry().contains(pos)
+            )
         )
 
     def check_state(self) -> None:
@@ -1531,8 +1622,26 @@ class LiquidGlassIsland(QWidget):
             return
 
         desktop_active = self.is_desktop_focused()
-        hover_active = self.is_mouse_at_top_trigger() or self.is_mouse_over_panel()
+        mouse_over_panel = self.is_mouse_over_panel()
+        hover_active = self.is_mouse_at_top_trigger() or mouse_over_panel
         want_visible = desktop_active or hover_active
+
+        if self._compact_mode:
+            if want_visible:
+                self.hide_counter = 0
+                self._triggered_by_hover = not desktop_active
+                if not self.is_expanded:
+                    self.animate_show()
+                if mouse_over_panel and self._compact_content_active:
+                    self._set_compact_content(False)
+                elif not mouse_over_panel and not self._compact_content_active:
+                    self._set_compact_content(True)
+            else:
+                self.hide_counter += 1
+                threshold = 4 if self._triggered_by_hover else 1
+                if self.hide_counter >= threshold and self.is_expanded:
+                    self.animate_hide(fast=False)
+            return
 
         if want_visible:
             self.hide_counter = 0
@@ -1551,6 +1660,7 @@ class LiquidGlassIsland(QWidget):
 
     def animate_show(self) -> None:
         self.is_expanded = True
+        self._stop_compact_geometry_animation()
         self.slide_anim.stop()
         if not self.isVisible():
             self.move(self.target_x, self.hidden_y)
@@ -1565,6 +1675,7 @@ class LiquidGlassIsland(QWidget):
 
     def animate_hide(self, fast: bool = False) -> None:
         self.is_expanded = False
+        self._stop_compact_geometry_animation()
         self.slide_anim.stop()
         if fast:
             self.move(self.target_x, self.hidden_y)
@@ -1587,6 +1698,7 @@ class LiquidGlassIsland(QWidget):
 
     def init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
+        self.main_layout = main_layout
         main_layout.setContentsMargins(20, 13, 20, 15)
         main_layout.setSpacing(6)
 
@@ -1618,7 +1730,7 @@ class LiquidGlassIsland(QWidget):
                     background: rgba(255, 255, 255, 48);
                 }
             """)
-            btn.clicked.connect(lambda checked, c=cmd: self._launch_shortcut(c))
+            btn.clicked.connect(partial(self._launch_shortcut, cmd))
             top_bar.addWidget(btn)
 
         self.audio_btn = QPushButton()
@@ -1678,16 +1790,19 @@ class LiquidGlassIsland(QWidget):
         close_btn.clicked.connect(QApplication.quit)
         top_bar.addWidget(close_btn)
 
-        main_layout.addLayout(top_bar)
+        self.top_bar_widget = QWidget(self)
+        self.top_bar_widget.setLayout(top_bar)
+        main_layout.addWidget(self.top_bar_widget)
 
         # Fila central multimedia
-        media_row = QHBoxLayout()
+        self.media_row_widget = QWidget(self)
+        media_row = QHBoxLayout(self.media_row_widget)
         media_row.setSpacing(14)
 
         self._placeholder_pixmap = make_vector_pixmap(
             "music", 26, QColor(255, 255, 255, 190), dpr=dpr
         )
-        self.album_art = QLabel(parent=self)
+        self.album_art = QLabel(parent=self.media_row_widget)
         self.album_art.setFixedSize(60, 60)
         self.album_art.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._reset_album_art()
@@ -1759,10 +1874,11 @@ class LiquidGlassIsland(QWidget):
         media_row.addWidget(self.play_btn)
         media_row.addWidget(self.next_btn)
 
-        main_layout.addLayout(media_row)
+        main_layout.addWidget(self.media_row_widget)
 
         # Tiempo y onda de progreso
-        timeline_row = QHBoxLayout()
+        self.timeline_widget = QWidget(self)
+        timeline_row = QHBoxLayout(self.timeline_widget)
         timeline_row.setSpacing(8)
         self.position_label = QLabel("0:00")
         self.position_label.setFixedWidth(36)
@@ -1782,7 +1898,7 @@ class LiquidGlassIsland(QWidget):
         self.duration_label.setStyleSheet("color: rgba(255, 255, 255, 170); background: transparent;")
         self.duration_label.setFont(QFont("Segoe UI", 8))
         timeline_row.addWidget(self.duration_label)
-        main_layout.addLayout(timeline_row)
+        main_layout.addWidget(self.timeline_widget)
 
         self.system_volume_slider, self.system_volume_value = self._create_volume_row(
             main_layout, tr("Windows")
@@ -1793,7 +1909,24 @@ class LiquidGlassIsland(QWidget):
         self.source_rows_layout.setContentsMargins(0, 0, 0, 0)
         self.source_rows_layout.setSpacing(2)
         main_layout.addWidget(self.source_rows_container)
+
+        self.compact_widget = QWidget(self)
+        self.compact_layout = QHBoxLayout(self.compact_widget)
+        self.compact_layout.setContentsMargins(0, 0, 0, 0)
+        self.compact_layout.setSpacing(8)
+        self.compact_clock_label = QLabel(self.compact_widget)
+        self.compact_clock_label.setFixedWidth(48)
+        self.compact_clock_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.compact_clock_label.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        self.compact_clock_label.setStyleSheet(
+            "color: rgba(245, 248, 255, 235); background: transparent;"
+        )
+        self.compact_layout.addWidget(self.compact_clock_label)
+        main_layout.addWidget(self.compact_widget)
+        self.compact_widget.hide()
+
         self.system_info_panel = SystemMonitorPanel(self)
+        self.system_info_panel.set_visible_metrics(self._visible_metric_keys)
         self.system_info_panel.setVisible(False)
         main_layout.addWidget(self.system_info_panel)
         self._volume_update_timer = QTimer(self)
@@ -1805,8 +1938,352 @@ class LiquidGlassIsland(QWidget):
 
     def toggle_system_info(self, enabled: bool) -> None:
         self._system_info_enabled = enabled
-        self.system_info_panel.setVisible(enabled)
+        self.system_info_panel.setVisible(
+            True if self._compact_content_active else enabled
+        )
         self._update_panel_height()
+
+    def _set_compact_content(self, compact: bool) -> None:
+        if compact == self._compact_content_active:
+            return
+        start_geometry = self.geometry()
+        animation = self._compact_geometry_animation
+        if animation.state() != QPropertyAnimation.State.Stopped:
+            animation.stop()
+        slide_animation = getattr(self, "slide_anim", None)
+        animate_geometry = self.isVisible() and self.is_expanded
+        if compact:
+            for widget in (
+                self.top_bar_widget,
+                self.media_row_widget,
+                self.timeline_widget,
+                self.system_volume_container,
+                self.source_rows_container,
+            ):
+                widget.hide()
+            self.main_layout.removeWidget(self.system_info_panel)
+            self.compact_layout.addWidget(self.system_info_panel, stretch=1)
+            self.system_info_panel.set_compact(True)
+            self.system_info_panel.show()
+            self.compact_widget.show()
+            self.main_layout.setContentsMargins(12, 5, 12, 5)
+            self.main_layout.setSpacing(0)
+            self._compact_content_active = True
+            self.panel_width = self._compact_panel_width
+            self.panel_height = self._compact_panel_height
+            self.setFixedSize(self.panel_width, self.panel_height)
+            self._compact_clock_timer.start()
+            self._update_compact_clock()
+        else:
+            self.compact_layout.removeWidget(self.system_info_panel)
+            self.main_layout.insertWidget(
+                self.main_layout.indexOf(self.compact_widget),
+                self.system_info_panel,
+            )
+            self.system_info_panel.set_compact(False)
+            self.compact_widget.hide()
+            for widget in (
+                self.top_bar_widget,
+                self.media_row_widget,
+                self.timeline_widget,
+                self.system_volume_container,
+                self.source_rows_container,
+            ):
+                widget.show()
+            self.system_info_panel.setVisible(self._system_info_enabled)
+            self.main_layout.setContentsMargins(20, 13, 20, 15)
+            self.main_layout.setSpacing(6)
+            self._compact_content_active = False
+            self._compact_clock_timer.stop()
+            self.panel_width = self._expanded_panel_width
+            self._update_panel_height()
+        self.update_screen_metrics()
+        target_geometry = QRect(
+            self.target_x,
+            self.shown_y if self.is_expanded else self.hidden_y,
+            self.panel_width,
+            self.panel_height,
+        )
+        if animate_geometry and start_geometry.size() != target_geometry.size():
+            if slide_animation is not None:
+                slide_animation.stop()
+            self.setMinimumSize(1, 1)
+            self.setMaximumSize(16777215, 16777215)
+            self.setGeometry(start_geometry)
+            animation.setDuration(280)
+            animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            animation.setStartValue(start_geometry)
+            animation.setEndValue(target_geometry)
+            animation.start()
+        else:
+            self.setFixedSize(self.panel_width, self.panel_height)
+            self.setGeometry(target_geometry)
+
+    def _on_compact_geometry_animation_finished(self) -> None:
+        self.setFixedSize(self.panel_width, self.panel_height)
+
+    def _stop_compact_geometry_animation(self) -> None:
+        if self._compact_geometry_animation.state() == QPropertyAnimation.State.Stopped:
+            return
+        self._compact_geometry_animation.stop()
+        self.setFixedSize(self.panel_width, self.panel_height)
+        self.update_screen_metrics()
+
+    def _update_compact_clock(self) -> None:
+        self.compact_clock_label.setText(time.strftime("%H:%M"))
+
+    def _install_settings_context_menu(self) -> None:
+        for widget in (self, *self.findChildren(QWidget)):
+            if isinstance(widget, QMenu):
+                continue
+            widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            widget.customContextMenuRequested.connect(
+                lambda position, target=widget: self.show_settings_menu(
+                    target.mapToGlobal(position)
+                )
+            )
+
+    def show_settings_menu(self, position: QPoint) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(self.audio_menu.styleSheet())
+        menu.addSection(tr("Settings"))
+
+        startup_action = QAction(tr("Start with Windows"), menu)
+        menu.addAction(startup_action)
+        startup_action.setCheckable(True)
+        try:
+            startup_action.setChecked(self._is_startup_enabled())
+        except OSError as error:
+            startup_action.setEnabled(False)
+            startup_action.setToolTip(
+                tr("Could not read startup setting: {error}", error=error)
+            )
+            QMessageBox.warning(
+                self,
+                tr("Settings"),
+                tr("Could not read startup setting: {error}", error=error),
+            )
+        startup_action.triggered.connect(self._set_startup_enabled)
+        self._startup_action = startup_action
+
+        metrics_menu = QMenu(tr("Visible metrics"), menu)
+        menu.addMenu(metrics_menu)
+        metric_titles = {
+            "CPU": tr("CPU"),
+            "GPU": tr("GPU"),
+            "MEMORY": tr("MEMORY"),
+            "DISK": tr(
+                "DISK {drive}",
+                drive=os.environ.get("SystemDrive", "C:").rstrip("\\/"),
+            ),
+            "NETWORK": tr("NETWORK"),
+            "UPTIME": tr("UPTIME"),
+        }
+        for metric_key in SystemMonitorPanel.METRIC_KEYS:
+            key = str(metric_key)
+            action = QAction(metric_titles[key], metrics_menu)
+            metrics_menu.addAction(action)
+            action.setCheckable(True)
+            action.setChecked(key in self._visible_metric_keys)
+            action.toggled.connect(
+                lambda checked, metric=key: self._set_metric_enabled(metric, checked)
+            )
+
+        menu.addSeparator()
+        opacity_widget = QWidget(menu)
+        opacity_layout = QHBoxLayout(opacity_widget)
+        opacity_layout.setContentsMargins(8, 4, 8, 4)
+        opacity_label = QLabel(tr("Glass opacity"), opacity_widget)
+        opacity_slider = QSlider(Qt.Orientation.Horizontal, opacity_widget)
+        opacity_slider.setRange(35, 100)
+        opacity_slider.setValue(self._glass_opacity_percent)
+        opacity_slider.setFixedWidth(110)
+        self._opacity_value_label = QLabel(
+            f"{self._glass_opacity_percent}%", opacity_widget
+        )
+        self._opacity_value_label.setFixedWidth(34)
+        opacity_layout.addWidget(opacity_label)
+        opacity_layout.addWidget(opacity_slider)
+        opacity_layout.addWidget(self._opacity_value_label)
+        opacity_action = QWidgetAction(menu)
+        opacity_action.setDefaultWidget(opacity_widget)
+        menu.addAction(opacity_action)
+        opacity_slider.valueChanged.connect(self._set_glass_opacity)
+
+        menu.addSeparator()
+        exit_action = QAction(tr("Exit AeroGlass"), menu)
+        exit_action.triggered.connect(QApplication.quit)
+        menu.addAction(exit_action)
+
+        self._settings_menu = menu
+        menu.aboutToHide.connect(lambda: self._clear_settings_menu(menu))
+        menu.popup(position)
+
+    def _clear_settings_menu(self, menu: QMenu) -> None:
+        if self._settings_menu is menu:
+            self._settings_menu = None
+
+    def _set_metric_enabled(self, metric_key: str, enabled: bool) -> None:
+        if enabled:
+            self._visible_metric_keys.add(metric_key)
+        else:
+            self._visible_metric_keys.discard(metric_key)
+        self.system_info_panel.set_visible_metrics(self._visible_metric_keys)
+        self.settings.setValue(
+            "visibleMetrics",
+            sorted(self._visible_metric_keys),
+        )
+        self.settings.sync()
+
+    def _set_glass_opacity(self, value: int) -> None:
+        self._glass_opacity_percent = value
+        self._glass_opacity = value / 100
+        self._opacity_value_label.setText(f"{value}%")
+        self.settings.setValue("glassOpacity", value)
+        self.settings.sync()
+        self.update()
+
+    @staticmethod
+    def _startup_command() -> str:
+        command = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            command.append(os.path.abspath(__file__))
+        return subprocess.list2cmdline(command)
+
+    @staticmethod
+    def _run_schtasks(*arguments: str) -> subprocess.CompletedProcess[str]:
+        executable = os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"),
+            "System32",
+            "schtasks.exe",
+        )
+        return subprocess.run(
+            [executable, *arguments],
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    @staticmethod
+    def _startup_task_missing(result: subprocess.CompletedProcess[str]) -> bool:
+        output = f"{result.stdout}\n{result.stderr}".casefold()
+        return any(
+            message in output
+            for message in (
+                "the system cannot find the file specified",
+                "el sistema no puede encontrar el archivo especificado",
+                "no se encuentra el archivo especificado",
+            )
+        )
+
+    @staticmethod
+    def _startup_task_error(result: subprocess.CompletedProcess[str]) -> OSError:
+        detail = (result.stderr or result.stdout).strip()
+        if not detail:
+            detail = f"Task Scheduler returned exit code {result.returncode}."
+        return OSError(detail)
+
+    @staticmethod
+    def _legacy_startup_enabled() -> bool:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                0,
+                winreg.KEY_QUERY_VALUE,
+            ) as key:
+                winreg.QueryValueEx(key, _STARTUP_TASK_NAME)
+        except FileNotFoundError:
+            return False
+        return True
+
+    @staticmethod
+    def _remove_legacy_startup() -> None:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                0,
+                winreg.KEY_SET_VALUE,
+            ) as key:
+                try:
+                    winreg.DeleteValue(key, _STARTUP_TASK_NAME)
+                except FileNotFoundError:
+                    pass
+        except FileNotFoundError:
+            pass
+
+    def _create_startup_task(self) -> None:
+        result = self._run_schtasks(
+            "/Create",
+            "/SC",
+            "ONLOGON",
+            "/TN",
+            _STARTUP_TASK_NAME,
+            "/TR",
+            self._startup_command(),
+            "/IT",
+            "/RL",
+            "LIMITED",
+            "/F",
+        )
+        if result.returncode != 0:
+            raise self._startup_task_error(result)
+        try:
+            self._remove_legacy_startup()
+        except OSError as error:
+            rollback = self._run_schtasks(
+                "/Delete",
+                "/TN",
+                _STARTUP_TASK_NAME,
+                "/F",
+            )
+            if rollback.returncode != 0 and not self._startup_task_missing(rollback):
+                raise OSError(
+                    f"{error}; could not roll back the scheduled task: "
+                    f"{self._startup_task_error(rollback)}"
+                ) from error
+            raise OSError(
+                f"Could not remove the previous startup entry: {error}"
+            ) from error
+
+    def _is_startup_enabled(self) -> bool:
+        result = self._run_schtasks("/Query", "/TN", _STARTUP_TASK_NAME)
+        if result.returncode == 0:
+            self._remove_legacy_startup()
+            return True
+        if not self._startup_task_missing(result):
+            raise self._startup_task_error(result)
+        if self._legacy_startup_enabled():
+            self._create_startup_task()
+            return True
+        return False
+
+    def _set_startup_enabled(self, enabled: bool) -> None:
+        try:
+            if enabled:
+                self._create_startup_task()
+            else:
+                result = self._run_schtasks(
+                    "/Delete",
+                    "/TN",
+                    _STARTUP_TASK_NAME,
+                    "/F",
+                )
+                if (
+                    result.returncode != 0
+                    and not self._startup_task_missing(result)
+                ):
+                    raise self._startup_task_error(result)
+                self._remove_legacy_startup()
+        except OSError as error:
+            if self._startup_action is not None:
+                self._startup_action.setChecked(not enabled)
+            QMessageBox.warning(
+                self,
+                tr("Settings"),
+                tr("Could not update startup setting: {error}", error=error),
+            )
 
     def show_audio_menu(self) -> None:
         self._populate_audio_menu(tr("Searching for audio devices…"))
@@ -1935,6 +2412,7 @@ class LiquidGlassIsland(QWidget):
         value_label.setStyleSheet("color: rgba(255, 255, 255, 185); background: transparent;")
         row.addWidget(value_label)
         self._style_volume_container(container)
+        self.system_volume_container = container
         parent_layout.addWidget(container)
         return slider, value_label
 
@@ -2047,6 +2525,8 @@ class LiquidGlassIsland(QWidget):
         self._update_panel_height()
 
     def _update_panel_height(self) -> None:
+        if self._compact_content_active:
+            return
         panel_height = (
             self._base_panel_height
             + len(self._source_rows) * self._source_row_height
@@ -2124,37 +2604,81 @@ class LiquidGlassIsland(QWidget):
                 border-color: {theme["accent"]};
             }}
         """)
-        play_hover = QColor(*theme["accent_rgba"]).lighter(112).name()
-        self.play_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {theme["accent"]};
-                border: 1px solid {theme["button_border"]};
-                border-radius: 19px;
-            }}
-            QPushButton:hover {{ background: {play_hover}; }}
-        """)
-        self.wave_bar.accent_color = QColor(*theme["accent_rgba"])
+        self._animate_to_accent_target()
+        self._apply_volume_slider_accent()
+        self.update()
+        self.wave_bar.update()
+
+    def _apply_volume_slider_accent(self) -> None:
+        theme = self.THEMES[self.theme_index]
+        accent = self._active_accent_color.name()
         panel_style = f"""
             QSlider::groove:horizontal {{
                 height: 5px; background: rgba(255,255,255,42); border-radius: 3px;
             }}
             QSlider::sub-page:horizontal {{
-                background: {theme["accent"]}; border-radius: 3px;
+                background: {accent}; border-radius: 3px;
             }}
             QSlider::handle:horizontal {{
                 width: 13px; margin: -5px 0; border-radius: 7px;
-                background: {theme["button_text"]}; border: 1px solid {theme["accent"]};
+                background: {theme["button_text"]}; border: 1px solid {accent};
             }}
             QSlider::handle:horizontal:hover {{
-                background: {theme["accent"]};
+                background: {accent};
             }}
         """
         self._volume_slider_style = panel_style
-        self.system_volume_slider.setStyleSheet(panel_style)
+        if hasattr(self, "system_volume_slider"):
+            self.system_volume_slider.setStyleSheet(panel_style)
         for _, _, slider, _ in self._source_rows.values():
             slider.setStyleSheet(panel_style)
-        self.update()
+
+    def _accent_target_color(self) -> QColor:
+        theme_color = QColor(*self.THEMES[self.theme_index]["accent_rgba"])
+        if self._album_art_color is None:
+            return theme_color
+        art_weight = 0.52
+        theme_weight = 1 - art_weight
+        return QColor(
+            round(self._album_art_color.red() * art_weight + theme_color.red() * theme_weight),
+            round(self._album_art_color.green() * art_weight + theme_color.green() * theme_weight),
+            round(self._album_art_color.blue() * art_weight + theme_color.blue() * theme_weight),
+            245,
+        )
+
+    def _animate_to_accent_target(self) -> None:
+        target = self._accent_target_color()
+        animation = getattr(self, "_accent_animation", None)
+        if animation is None:
+            self._active_accent_color = target
+            self._apply_accent_color()
+            return
+        animation.stop()
+        animation.setStartValue(self._active_accent_color)
+        animation.setEndValue(target)
+        animation.start()
+
+    def _on_accent_animation_value(self, value: object) -> None:
+        if not isinstance(value, QColor):
+            raise TypeError("La animación de acento debe producir un QColor.")
+        self._active_accent_color = value
+        self._apply_accent_color()
+
+    def _apply_accent_color(self) -> None:
+        accent = self._active_accent_color
+        theme = self.THEMES[self.theme_index]
+        self.play_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {accent.name()};
+                border: 1px solid {theme["button_border"]};
+                border-radius: 19px;
+            }}
+            QPushButton:hover {{ background: {accent.lighter(112).name()}; }}
+        """)
+        self.wave_bar.accent_color = QColor(accent)
+        self.play_btn.update()
         self.wave_bar.update()
+        self._apply_volume_slider_accent()
 
     @staticmethod
     def _launch_shortcut(target: str) -> None:
@@ -2164,7 +2688,9 @@ class LiquidGlassIsland(QWidget):
             pass
 
     def paintEvent(self, event) -> None:
+        del event
         painter = QPainter(self)
+        painter.setOpacity(self._glass_opacity)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         theme = self.current_theme
@@ -2199,21 +2725,27 @@ class LiquidGlassIsland(QWidget):
         top_line.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.setPen(QPen(top_line, 1.0))
         painter.drawLine(QPointF(24, 2), QPointF(self.width() - 24, 2))
+        painter.end()
 
     def _reset_album_art(self) -> None:
         self._has_album_art = False
+        had_album_color = self._album_art_color is not None
+        self._album_art_color = None
         self.album_art.setStyleSheet("""
             background-color: rgba(255, 255, 255, 22);
             border-radius: 12px;
         """)
         self.album_art.setText("")
         self.album_art.setPixmap(self._placeholder_pixmap)
+        if had_album_color:
+            self._animate_to_accent_target()
 
     def _set_album_art_b64(self, thumb_b64: str) -> None:
         try:
-            raw = base64.b64decode(thumb_b64)
+            raw = base64.b64decode(thumb_b64, validate=True)
             src = QPixmap()
             if not src.loadFromData(raw) or src.isNull():
+                _LOGGER.warning("No se pudo decodificar la carátula multimedia.")
                 self._reset_album_art()
                 return
 
@@ -2248,7 +2780,10 @@ class LiquidGlassIsland(QWidget):
             self.album_art.setStyleSheet("background: transparent; border-radius: 12px;")
             self.album_art.setText("")
             self.album_art.setPixmap(rounded)
-        except Exception:
+            self._album_art_color = _dominant_art_color(cropped.toImage())
+            self._animate_to_accent_target()
+        except (binascii.Error, ValueError) as error:
+            _LOGGER.warning("No se pudo cargar la carátula multimedia: %s", error)
             self._reset_album_art()
 
     def toggle_play_pause(self) -> None:
@@ -2285,10 +2820,14 @@ class LiquidGlassIsland(QWidget):
         thumb_b64: str,
     ) -> None:
         if not has_session or (not title and not artist):
+            should_compact = bool(self._current_track_key) or not self._compact_mode
             self._current_track_key = ""
             self.title_label.setText(tr("Nothing playing"))
             self.artist_label.setText(tr("Ready to control media"))
             self.is_playing = False
+            self._compact_mode = True
+            if should_compact:
+                self._set_compact_content(True)
             self.wave_bar.reset()
             self.duration_label.setText("0:00")
             self._reset_album_art()
@@ -2297,6 +2836,7 @@ class LiquidGlassIsland(QWidget):
 
         track_key = f"{title}|{artist}"
         track_changed = track_key != self._current_track_key
+        playback_state_changed = playing != self.is_playing
         self._current_track_key = track_key
 
         display_title = title if title else tr("No title")
@@ -2309,6 +2849,9 @@ class LiquidGlassIsland(QWidget):
         self.title_label.setText(display_title)
         self.artist_label.setText(display_artist)
         self.is_playing = playing
+        self._compact_mode = not playing
+        if track_changed or playback_state_changed:
+            self._set_compact_content(self._compact_mode)
         self.duration_label.setText(self._format_media_time(duration))
         self.wave_bar.sync_timeline(track_changed, playing, duration, position)
         self.play_btn.setIcon(self._pause_icon if playing else self._play_icon)
@@ -2322,6 +2865,9 @@ class LiquidGlassIsland(QWidget):
         self.visibility_timer.stop()
         self.media_timer.stop()
         self._volume_update_timer.stop()
+        self._compact_clock_timer.stop()
+        self._accent_animation.stop()
+        self._compact_geometry_animation.stop()
         self.system_info_panel.cleanup()
         self.media_worker.stop()
         self.audio_worker.stop()

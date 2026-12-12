@@ -63,8 +63,8 @@ def _parse_cpu_temperature(snapshot: bytes) -> float | None:
     try:
         (
             version,
-            _revision,
-            _poll_time,
+            _,
+            _,
             sensor_offset,
             sensor_size,
             sensor_count,

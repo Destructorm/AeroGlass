@@ -10,7 +10,7 @@ import tempfile
 import time
 import winreg
 from collections.abc import Iterable
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
 import psutil
 import pythoncom
@@ -20,9 +20,23 @@ import win32con
 import win32pdh
 import win32security
 import win32com.client
-from PyQt6.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QFont, QFontMetrics
-from PyQt6.QtWidgets import QFrame, QGridLayout, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtCore import (
+    QObject,
+    QThread,
+    QTimer,
+    Qt,
+    QVariantAnimation,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPalette
+from PyQt6.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QLabel,
+    QVBoxLayout,
+    QWidget,
+)
 
 from hwinfo_shared_memory import read_cpu_temperature as read_hwinfo_cpu_temperature
 from i18n import tr
@@ -753,6 +767,19 @@ def _format_uptime(boot_time: float) -> str:
 
 
 class SystemMonitorPanel(QFrame):
+    METRIC_KEYS = ("CPU", "GPU", "MEMORY", "DISK", "NETWORK", "UPTIME")
+    _METRIC_COLORS = {
+        "normal": QColor("#F0F6FC"),
+        "warning": QColor("#FFB547"),
+        "critical": QColor("#FF5B5B"),
+    }
+    _USAGE_AMBER_THRESHOLD = 70.0
+    _USAGE_RED_THRESHOLD = 90.0
+    _TEMPERATURE_THRESHOLDS = {
+        "CPU": (70.0, 80.0),
+        "GPU": (75.0, 85.0),
+    }
+    _COLOR_TRANSITION_MS = 350
     _gpu_monitoring_changed = pyqtSignal(bool, arguments=["enabled"])
     _gpu_shutdown_requested = pyqtSignal(arguments=[])
     _temperature_monitoring_changed = pyqtSignal(bool, arguments=["enabled"])
@@ -761,7 +788,9 @@ class SystemMonitorPanel(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._system_drive = os.environ.get("SystemDrive", "C:").rstrip("\\/")
-        metric_keys = ("CPU", "GPU", "MEMORY", "DISK", "NETWORK", "UPTIME")
+        self._metric_keys = self.METRIC_KEYS
+        self._selected_metrics = set(self._metric_keys)
+        self._compact = False
         metric_titles = {
             "CPU": tr("CPU"),
             "GPU": tr("GPU"),
@@ -781,12 +810,28 @@ class SystemMonitorPanel(QFrame):
         """)
 
         layout = QGridLayout(self)
+        self._metrics_layout = layout
         layout.setContentsMargins(10, 7, 10, 7)
         layout.setHorizontalSpacing(12)
         layout.setVerticalSpacing(4)
         self.values: dict[str, QLabel] = {}
+        self._metric_cells: dict[str, QWidget] = {}
+        self._compact_summary = QLabel(self)
+        self._compact_summary.setFont(QFont("Segoe UI", 7, QFont.Weight.DemiBold))
+        self._compact_summary.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._compact_summary.setWordWrap(False)
+        self._compact_summary.setMinimumWidth(0)
+        self._compact_summary.setStyleSheet(
+            "color: rgba(245, 248, 255, 235); background: transparent;"
+        )
+        self._compact_summary.hide()
+        self._metric_color_states: dict[str, Literal["normal", "warning", "critical"]] = {
+            "CPU": "normal",
+            "GPU": "normal",
+        }
+        self._metric_color_animations: dict[str, QVariantAnimation] = {}
 
-        for index, metric_key in enumerate(metric_keys):
+        for metric_key in self._metric_keys:
             cell = QWidget(self)
             cell_layout = QVBoxLayout(cell)
             cell_layout.setContentsMargins(0, 0, 0, 0)
@@ -797,13 +842,20 @@ class SystemMonitorPanel(QFrame):
             title.setStyleSheet("color: rgba(220, 235, 250, 150); background: transparent;")
             value = QLabel("—", cell)
             value.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
-            value.setStyleSheet("color: #F0F6FC; background: transparent;")
+            value.setStyleSheet("background: transparent;")
+            value_palette = value.palette()
+            value_palette.setColor(
+                QPalette.ColorRole.WindowText,
+                self._METRIC_COLORS["normal"],
+            )
+            value.setPalette(value_palette)
             value.setMaximumWidth(145)
             value.setMinimumWidth(0)
             cell_layout.addWidget(title)
             cell_layout.addWidget(value)
-            layout.addWidget(cell, index // 3, index % 3)
             self.values[metric_key] = value
+            self._metric_cells[metric_key] = cell
+        self._apply_metric_visibility()
 
         self._cpu_name = _read_cpu_name()
         self.values["CPU"].setToolTip(self._cpu_name)
@@ -845,6 +897,85 @@ class SystemMonitorPanel(QFrame):
         self._timer = QTimer(self)
         self._timer.setInterval(1500)
         self._timer.timeout.connect(self.refresh)
+
+    def set_visible_metrics(self, metric_keys: set[str]) -> None:
+        self._selected_metrics = set(self._metric_keys).intersection(metric_keys)
+        self._apply_metric_visibility()
+
+    def set_compact(self, compact: bool) -> None:
+        if self._compact == compact:
+            return
+        self._compact = compact
+        if compact:
+            self.setFixedHeight(34)
+            self._metrics_layout.setContentsMargins(0, 0, 0, 0)
+            self.setStyleSheet("""
+                QFrame#systemMonitorPanel {
+                    background: transparent;
+                    border: none;
+                    border-radius: 0;
+                }
+            """)
+        else:
+            self.setFixedHeight(88)
+            self._metrics_layout.setContentsMargins(10, 7, 10, 7)
+            self.setStyleSheet("""
+                QFrame#systemMonitorPanel {
+                    background: rgba(255, 255, 255, 9);
+                    border: 1px solid rgba(255, 255, 255, 22);
+                    border-radius: 12px;
+                }
+            """)
+        self._apply_metric_visibility()
+
+    def _apply_metric_visibility(self) -> None:
+        while self._metrics_layout.count():
+            self._metrics_layout.takeAt(0)
+
+        if self._compact:
+            self._compact_summary.show()
+            self._metrics_layout.addWidget(self._compact_summary, 0, 0, 1, 3)
+            for cell in self._metric_cells.values():
+                cell.hide()
+            self._update_compact_summary()
+            return
+
+        self._compact_summary.hide()
+        visible_metrics = tuple(
+            key for key in self._metric_keys if key in self._selected_metrics
+        )
+        for index, metric_key in enumerate(visible_metrics):
+            cell = self._metric_cells[metric_key]
+            cell.show()
+            self._metrics_layout.addWidget(
+                cell,
+                index // 3,
+                index % 3,
+            )
+        for metric_key, cell in self._metric_cells.items():
+            if metric_key not in visible_metrics:
+                cell.hide()
+
+    def _update_compact_summary(self) -> None:
+        cpu_usage = (
+            f"{self._cpu_usage:.0f}%"
+            if self._cpu_usage is not None
+            else tr("N/A")
+        )
+        gpu_usage = (
+            f"{self._gpu_usage:.0f}%"
+            if self._gpu_usage is not None
+            else tr("N/A")
+        )
+        cpu_temperature = (
+            f"{self._cpu_temperature:.0f}°C"
+            if self._cpu_temperature is not None
+            else tr("N/A")
+        )
+        self._compact_summary.setText(
+            f"{tr('CPU')} {cpu_usage} · {tr('GPU')} {gpu_usage} · "
+            f"{tr('TEMP')} {cpu_temperature}"
+        )
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -901,21 +1032,86 @@ class SystemMonitorPanel(QFrame):
         return tr("Temperature: {temperature:.0f}°C", temperature=temperature)
 
     def _update_usage_display(
-        self, metric: str, usage: float | None, temperature: float | None
+        self,
+        metric: Literal["CPU", "GPU"],
+        usage: float | None,
+        temperature: float | None,
     ) -> None:
         if usage is None and temperature is None:
             self._set_value(metric, tr("N/A"))
+        else:
+            parts = []
+            if usage is not None:
+                parts.append(f"{usage:.0f}%")
+            else:
+                parts.append(tr("N/A"))
+            if temperature is not None:
+                parts.append(f"{temperature:.0f}°C")
+            else:
+                parts.append(f"{tr('N/A')}°C")
+            self._set_value(metric, " · ".join(parts))
+        self._set_metric_color(
+            metric, self._metric_severity(metric, usage, temperature)
+        )
+        self._update_compact_summary()
+
+    @classmethod
+    def _metric_severity(
+        cls,
+        metric: Literal["CPU", "GPU"],
+        usage: float | None,
+        temperature: float | None,
+    ) -> Literal["normal", "warning", "critical"]:
+        amber_temperature, red_temperature = cls._TEMPERATURE_THRESHOLDS[metric]
+        if (
+            usage is not None and usage >= cls._USAGE_RED_THRESHOLD
+        ) or (
+            temperature is not None and temperature >= red_temperature
+        ):
+            return "critical"
+        if (
+            usage is not None and usage >= cls._USAGE_AMBER_THRESHOLD
+        ) or (
+            temperature is not None and temperature >= amber_temperature
+        ):
+            return "warning"
+        return "normal"
+
+    def _set_metric_color(
+        self,
+        metric: Literal["CPU", "GPU"],
+        severity: Literal["normal", "warning", "critical"],
+    ) -> None:
+        if self._metric_color_states[metric] == severity:
             return
-        parts = []
-        if usage is not None:
-            parts.append(f"{usage:.0f}%")
+
+        label = self.values[metric]
+        animation = self._metric_color_animations.get(metric)
+        if animation is None:
+            animation = QVariantAnimation(self)
+            animation.setDuration(self._COLOR_TRANSITION_MS)
+
+            def apply_color(value: object, metric_key: str = metric) -> None:
+                if not isinstance(value, QColor):
+                    raise TypeError("La animación de color debe producir un QColor.")
+                self._apply_metric_color(metric_key, value)
+
+            animation.valueChanged.connect(apply_color)
+            self._metric_color_animations[metric] = animation
         else:
-            parts.append(tr("N/A"))
-        if temperature is not None:
-            parts.append(f"{temperature:.0f}°C")
-        else:
-            parts.append(f"{tr('N/A')}°C")
-        self._set_value(metric, " · ".join(parts))
+            animation.stop()
+
+        animation.setStartValue(
+            label.palette().color(QPalette.ColorRole.WindowText)
+        )
+        animation.setEndValue(self._METRIC_COLORS[severity])
+        self._metric_color_states[metric] = severity
+        animation.start()
+
+    def _apply_metric_color(self, metric: str, color: QColor) -> None:
+        palette = self.values[metric].palette()
+        palette.setColor(QPalette.ColorRole.WindowText, color)
+        self.values[metric].setPalette(palette)
 
     def _set_value(self, metric: str, text: str) -> None:
         label = self.values[metric]
@@ -975,6 +1171,8 @@ class SystemMonitorPanel(QFrame):
 
     def cleanup(self) -> None:
         self._timer.stop()
+        for animation in self._metric_color_animations.values():
+            animation.stop()
         if self._gpu_thread.isRunning():
             self._gpu_shutdown_requested.emit()
             self._gpu_thread.wait()
