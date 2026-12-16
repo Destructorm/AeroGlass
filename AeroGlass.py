@@ -42,6 +42,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QAction,
+    QActionGroup,
     QColor,
     QCursor,
     QFont,
@@ -57,7 +58,6 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -76,7 +76,8 @@ from i18n import tr
 from system_monitor import SystemMonitorPanel
 
 
-VERSION = "1.4.0"
+VERSION = "1.6.0"
+_EXECUTABLE_NAME = "AeroGlass.exe"
 _STARTUP_TASK_NAME = "AeroGlass"
 GITHUB_REPO = "Destructorm/App-HUD-Win"
 MAX_UPDATE_SIZE = 200 * 1024 * 1024
@@ -405,6 +406,10 @@ def make_vector_pixmap(kind: str, size: int, color: QColor, dpr: float = 2.0) ->
         painter.setPen(QPen(color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawLine(QPointF(7.2, 7.2), QPointF(16.8, 16.8))
         painter.drawLine(QPointF(16.8, 7.2), QPointF(7.2, 16.8))
+    elif kind == "minimize":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawRoundedRect(QRectF(5.0, 10.5, 14.0, 3.0), 1.5, 1.5)
     elif kind == "prev":
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
@@ -565,8 +570,10 @@ def descargar_e_instalar(download_url: str, expected_digest: str) -> None:
     if not getattr(sys, "frozen", False):
         return
     current_exe = os.path.abspath(sys.executable)
-    if os.path.basename(current_exe).casefold() != "liquidisland.exe":
-        raise RuntimeError("La autoactualización solo está habilitada para LiquidIsland.exe.")
+    if os.path.basename(current_exe).casefold() != _EXECUTABLE_NAME.casefold():
+        raise RuntimeError(
+            f"La autoactualización solo está habilitada para {_EXECUTABLE_NAME}."
+        )
 
     new_exe = _download_verified_update(download_url, expected_digest)
     _start_update_helper(new_exe, current_exe)
@@ -580,7 +587,7 @@ def comprobar_actualizaciones() -> None:
         request = urllib.request.Request(
             f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
             headers={
-                "User-Agent": "LiquidIsland-Updater",
+                "User-Agent": "AeroGlass-Updater",
                 "Accept": "application/vnd.github+json",
             },
         )
@@ -594,12 +601,12 @@ def comprobar_actualizaciones() -> None:
         asset = next(
             (
                 item for item in release.get("assets", [])
-                if item.get("name", "").casefold() == "liquidisland.exe"
+                if item.get("name", "").casefold() == _EXECUTABLE_NAME.casefold()
             ),
             None,
         )
         if asset is None:
-            raise ValueError("La release nueva no contiene LiquidIsland.exe.")
+            raise ValueError(f"La release nueva no contiene {_EXECUTABLE_NAME}.")
 
         download_url = str(asset.get("browser_download_url", ""))
         digest = str(asset.get("digest", ""))
@@ -1341,6 +1348,7 @@ class LiquidGlassIsland(QWidget):
         self.is_playing = False
         self._compact_mode = True
         self._compact_content_active = False
+        self._compact_expansion_locked = False
         self.theme_index = 0
         self._updating_volume_sliders = False
         self._source_rows: dict[str, tuple[QWidget, QLabel, QSlider, QLabel]] = {}
@@ -1356,6 +1364,9 @@ class LiquidGlassIsland(QWidget):
         self._album_art_color: QColor | None = None
         self._active_accent_color = QColor(*self.THEMES[0]["accent_rgba"])
         self.settings = QSettings("AeroGlass", "AeroGlass")
+        self._hide_compact_hud = self.settings.value(
+            "hideCompactHud", False, type=bool
+        )
         metric_setting = self.settings.value(
             "visibleMetrics", list(SystemMonitorPanel.METRIC_KEYS)
         )
@@ -1380,6 +1391,7 @@ class LiquidGlassIsland(QWidget):
         self._glass_opacity_percent = min(100, max(35, opacity))
         self._glass_opacity = self._glass_opacity_percent / 100
         self._settings_menu: QMenu | None = None
+        self._settings_menu_reopen_pending = False
         self._startup_action: QAction | None = None
         self.init_ui()
         self._accent_animation = QVariantAnimation(self)
@@ -1601,18 +1613,43 @@ class LiquidGlassIsland(QWidget):
         return (
             current_rect.adjusted(-16, -16, 16, 16).contains(pos)
             or target_rect.adjusted(-16, -16, 16, 16).contains(pos)
-            or (
-                self.audio_menu.isVisible()
-                and self.audio_menu.geometry().contains(pos)
-            )
-            or (
-                self._settings_menu is not None
-                and self._settings_menu.isVisible()
-                and self._settings_menu.geometry().contains(pos)
-            )
+            or self._menu_tree_contains(self.audio_menu, pos)
+            or self._menu_tree_contains(self._settings_menu, pos)
+        )
+
+    def _menu_tree_contains(self, menu: QMenu | None, position: QPoint) -> bool:
+        if menu is None:
+            return False
+        if menu.isVisible() and menu.geometry().contains(position):
+            return True
+        return any(
+            self._menu_tree_contains(action.menu(), position)
+            for action in menu.actions()
+            if action.menu() is not None
+        )
+
+    def _menu_tree_is_visible(self, menu: QMenu | None) -> bool:
+        if menu is None:
+            return False
+        return menu.isVisible() or any(
+            self._menu_tree_is_visible(action.menu())
+            for action in menu.actions()
+            if action.menu() is not None
+        )
+
+    def _settings_menu_is_active(self) -> bool:
+        return self._settings_menu_reopen_pending or self._menu_tree_is_visible(
+            self._settings_menu
         )
 
     def check_state(self) -> None:
+        if self._settings_menu_is_active():
+            self.hide_counter = 0
+            self._triggered_by_hover = False
+            if not self.is_expanded or not self.isVisible():
+                self.animate_show()
+            return
+
         # 1. Juego a pantalla completa o sin bordes activo: ocultar completamente al instante
         if self.is_fullscreen_game_active():
             self.hide_counter = 0
@@ -1621,18 +1658,27 @@ class LiquidGlassIsland(QWidget):
                 self.animate_hide(fast=True)
             return
 
-        desktop_active = self.is_desktop_focused()
         mouse_over_panel = self.is_mouse_over_panel()
-        hover_active = self.is_mouse_at_top_trigger() or mouse_over_panel
-        want_visible = desktop_active or hover_active
+        top_trigger_active = self.is_mouse_at_top_trigger()
+        hover_active = top_trigger_active or mouse_over_panel
 
         if self._compact_mode:
+            want_visible = (
+                hover_active if self._hide_compact_hud else True
+            )
             if want_visible:
                 self.hide_counter = 0
-                self._triggered_by_hover = not desktop_active
+                self._triggered_by_hover = self._hide_compact_hud
                 if not self.is_expanded:
                     self.animate_show()
-                if mouse_over_panel and self._compact_content_active:
+                pointer_inside_panel = self.geometry().contains(QCursor.pos())
+                if (
+                    mouse_over_panel
+                    and pointer_inside_panel
+                    and not top_trigger_active
+                    and self._compact_content_active
+                    and not self._compact_expansion_locked
+                ):
                     self._set_compact_content(False)
                 elif not mouse_over_panel and not self._compact_content_active:
                     self._set_compact_content(True)
@@ -1643,6 +1689,8 @@ class LiquidGlassIsland(QWidget):
                     self.animate_hide(fast=False)
             return
 
+        desktop_active = self.is_desktop_focused()
+        want_visible = desktop_active or hover_active
         if want_visible:
             self.hide_counter = 0
             if not desktop_active:
@@ -1707,7 +1755,10 @@ class LiquidGlassIsland(QWidget):
 
         # Fila superior de iconos vectoriales
         top_bar = QHBoxLayout()
-        top_bar.setSpacing(10)
+        top_bar.setSpacing(8)
+        media_controls = QHBoxLayout()
+        media_controls.setContentsMargins(0, 0, 0, 0)
+        media_controls.setSpacing(6)
 
         shortcuts = [
             ("music", "spotify:"),
@@ -1731,7 +1782,7 @@ class LiquidGlassIsland(QWidget):
                 }
             """)
             btn.clicked.connect(partial(self._launch_shortcut, cmd))
-            top_bar.addWidget(btn)
+            media_controls.addWidget(btn)
 
         self.audio_btn = QPushButton()
         self.audio_btn.setFixedSize(28, 28)
@@ -1752,26 +1803,55 @@ class LiquidGlassIsland(QWidget):
             }
         """)
         self.audio_btn.clicked.connect(self.show_audio_menu)
-        top_bar.addWidget(self.audio_btn)
+        media_controls.addWidget(self.audio_btn)
 
         self.audio_menu = QMenu(self)
+        top_bar.addLayout(media_controls)
 
-        self.theme_btn = QPushButton()
-        self.theme_btn.setFixedSize(88, 24)
-        self.theme_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.theme_btn.setToolTip(tr("Change color theme"))
-        self.theme_btn.clicked.connect(self.toggle_theme)
-        top_bar.addWidget(self.theme_btn)
-
-        self.system_info_toggle = QCheckBox("PC")
-        self.system_info_toggle.setToolTip(tr("Show system information"))
-        self.system_info_toggle.setFixedHeight(24)
-        self.system_info_toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.system_info_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.system_info_toggle.toggled.connect(self.toggle_system_info)
-        top_bar.addWidget(self.system_info_toggle)
         top_bar.addStretch()
+
+        window_actions = QHBoxLayout()
+        window_actions.setContentsMargins(0, 0, 0, 0)
+        window_actions.setSpacing(4)
+        self.window_actions_layout = window_actions
+
+        self.compact_lock_button = QPushButton(self)
+        self.compact_lock_button.setFixedSize(32, 20)
+        self.compact_lock_button.setIcon(
+            make_vector_icon("minimize", 15, QColor(255, 255, 255, 235), dpr=dpr)
+        )
+        self.compact_lock_button.setIconSize(QSize(15, 15))
+        self.compact_lock_button.setCheckable(True)
+        self.compact_lock_button.setChecked(False)
+        self.compact_lock_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.compact_lock_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.compact_lock_button.setToolTip(tr("Keep HUD compact"))
+        self.compact_lock_button.setAccessibleName(tr("Keep HUD compact"))
+        self.compact_lock_button.toggled.connect(
+            self._set_compact_expansion_locked
+        )
+        window_actions.addWidget(self.compact_lock_button)
+
+        self.settings_btn = QPushButton()
+        self.settings_btn.setFixedSize(24, 24)
+        self.settings_btn.setIcon(
+            make_vector_icon("settings", 14, QColor(255, 255, 255, 175), dpr=dpr)
+        )
+        self.settings_btn.setIconSize(QSize(14, 14))
+        self.settings_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.settings_btn.setToolTip(tr("Settings"))
+        self.settings_btn.setAccessibleName(tr("Settings"))
+        self.settings_btn.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                border: none;
+                border-radius: 12px;
+            }
+            QPushButton:hover { background: rgba(255, 255, 255, 42); }
+        """)
+        self.settings_btn.clicked.connect(self._show_settings_menu_from_button)
+        window_actions.addWidget(self.settings_btn)
 
         close_btn = QPushButton()
         close_btn.setFixedSize(24, 24)
@@ -1788,7 +1868,8 @@ class LiquidGlassIsland(QWidget):
             QPushButton:hover { background: rgba(255, 80, 80, 140); }
         """)
         close_btn.clicked.connect(QApplication.quit)
-        top_bar.addWidget(close_btn)
+        window_actions.addWidget(close_btn)
+        top_bar.addLayout(window_actions)
 
         self.top_bar_widget = QWidget(self)
         self.top_bar_widget.setLayout(top_bar)
@@ -1944,6 +2025,8 @@ class LiquidGlassIsland(QWidget):
         self._update_panel_height()
 
     def _set_compact_content(self, compact: bool) -> None:
+        if not compact and self._compact_expansion_locked:
+            return
         if compact == self._compact_content_active:
             return
         start_geometry = self.geometry()
@@ -1963,6 +2046,8 @@ class LiquidGlassIsland(QWidget):
                 widget.hide()
             self.main_layout.removeWidget(self.system_info_panel)
             self.compact_layout.addWidget(self.system_info_panel, stretch=1)
+            self.window_actions_layout.removeWidget(self.compact_lock_button)
+            self.compact_layout.addWidget(self.compact_lock_button)
             self.system_info_panel.set_compact(True)
             self.system_info_panel.show()
             self.compact_widget.show()
@@ -1971,11 +2056,12 @@ class LiquidGlassIsland(QWidget):
             self._compact_content_active = True
             self.panel_width = self._compact_panel_width
             self.panel_height = self._compact_panel_height
-            self.setFixedSize(self.panel_width, self.panel_height)
             self._compact_clock_timer.start()
             self._update_compact_clock()
         else:
             self.compact_layout.removeWidget(self.system_info_panel)
+            self.compact_layout.removeWidget(self.compact_lock_button)
+            self.window_actions_layout.insertWidget(0, self.compact_lock_button)
             self.main_layout.insertWidget(
                 self.main_layout.indexOf(self.compact_widget),
                 self.system_info_panel,
@@ -1996,7 +2082,7 @@ class LiquidGlassIsland(QWidget):
             self._compact_content_active = False
             self._compact_clock_timer.stop()
             self.panel_width = self._expanded_panel_width
-            self._update_panel_height()
+            self._update_panel_height(resize=False)
         self.update_screen_metrics()
         target_geometry = QRect(
             self.target_x,
@@ -2032,6 +2118,17 @@ class LiquidGlassIsland(QWidget):
     def _update_compact_clock(self) -> None:
         self.compact_clock_label.setText(time.strftime("%H:%M"))
 
+    def _set_compact_expansion_locked(self, locked: bool) -> None:
+        self._compact_expansion_locked = locked
+        label = tr("Allow HUD expansion") if locked else tr("Keep HUD compact")
+        self.compact_lock_button.setToolTip(label)
+        self.compact_lock_button.setAccessibleName(label)
+        self._apply_compact_lock_button_style()
+        if locked:
+            self._set_compact_content(True)
+        else:
+            self._set_compact_content(False)
+
     def _install_settings_context_menu(self) -> None:
         for widget in (self, *self.findChildren(QWidget)):
             if isinstance(widget, QMenu):
@@ -2042,6 +2139,12 @@ class LiquidGlassIsland(QWidget):
                     target.mapToGlobal(position)
                 )
             )
+
+    def _show_settings_menu_from_button(self) -> None:
+        position = self.settings_btn.mapToGlobal(
+            QPoint(0, self.settings_btn.height())
+        )
+        self.show_settings_menu(position)
 
     def show_settings_menu(self, position: QPoint) -> None:
         menu = QMenu(self)
@@ -2063,8 +2166,42 @@ class LiquidGlassIsland(QWidget):
                 tr("Settings"),
                 tr("Could not read startup setting: {error}", error=error),
             )
+        startup_action.triggered.connect(self._keep_settings_menu_open)
         startup_action.triggered.connect(self._set_startup_enabled)
         self._startup_action = startup_action
+
+        hide_compact_action = QAction(
+            tr("Hide compact HUD (show on top-center hover)"), menu
+        )
+        menu.addAction(hide_compact_action)
+        hide_compact_action.setCheckable(True)
+        hide_compact_action.setChecked(self._hide_compact_hud)
+        hide_compact_action.triggered.connect(self._keep_settings_menu_open)
+        hide_compact_action.toggled.connect(self._set_hide_compact_hud)
+
+        theme_menu = QMenu(tr("Color theme"), menu)
+        menu.addMenu(theme_menu)
+        theme_group = QActionGroup(theme_menu)
+        theme_group.setExclusive(True)
+        for index, theme in enumerate(self.THEMES):
+            theme_action = QAction(tr(theme["name"]), theme_menu)
+            theme_action.setCheckable(True)
+            theme_action.setChecked(index == self.theme_index)
+            theme_group.addAction(theme_action)
+            theme_menu.addAction(theme_action)
+            theme_action.triggered.connect(self._keep_settings_menu_open)
+            theme_action.triggered.connect(
+                lambda _checked=False, selected_index=index: self._set_theme(
+                    selected_index
+                )
+            )
+
+        performance_action = QAction(tr("Show hardware performance"), menu)
+        performance_action.setCheckable(True)
+        performance_action.setChecked(self._system_info_enabled)
+        performance_action.triggered.connect(self._keep_settings_menu_open)
+        performance_action.toggled.connect(self.toggle_system_info)
+        menu.addAction(performance_action)
 
         metrics_menu = QMenu(tr("Visible metrics"), menu)
         menu.addMenu(metrics_menu)
@@ -2085,6 +2222,7 @@ class LiquidGlassIsland(QWidget):
             metrics_menu.addAction(action)
             action.setCheckable(True)
             action.setChecked(key in self._visible_metric_keys)
+            action.triggered.connect(self._keep_settings_menu_open)
             action.toggled.connect(
                 lambda checked, metric=key: self._set_metric_enabled(metric, checked)
             )
@@ -2121,7 +2259,25 @@ class LiquidGlassIsland(QWidget):
 
     def _clear_settings_menu(self, menu: QMenu) -> None:
         if self._settings_menu is menu:
+            QTimer.singleShot(
+                0,
+                lambda settings_menu=menu: self._finish_settings_menu_hide(
+                    settings_menu
+                ),
+            )
+
+    def _keep_settings_menu_open(self, *_args: object) -> None:
+        if self._settings_menu is not None:
+            self._settings_menu_reopen_pending = True
+
+    def _finish_settings_menu_hide(self, menu: QMenu) -> None:
+        if self._settings_menu is menu:
+            if self._settings_menu_reopen_pending:
+                self._settings_menu_reopen_pending = False
+                menu.popup(menu.pos())
+                return
             self._settings_menu = None
+            menu.deleteLater()
 
     def _set_metric_enabled(self, metric_key: str, enabled: bool) -> None:
         if enabled:
@@ -2133,6 +2289,11 @@ class LiquidGlassIsland(QWidget):
             "visibleMetrics",
             sorted(self._visible_metric_keys),
         )
+        self.settings.sync()
+
+    def _set_hide_compact_hud(self, enabled: bool) -> None:
+        self._hide_compact_hud = enabled
+        self.settings.setValue("hideCompactHud", enabled)
         self.settings.sync()
 
     def _set_glass_opacity(self, value: int) -> None:
@@ -2524,7 +2685,7 @@ class LiquidGlassIsland(QWidget):
 
         self._update_panel_height()
 
-    def _update_panel_height(self) -> None:
+    def _update_panel_height(self, resize: bool = True) -> None:
         if self._compact_content_active:
             return
         panel_height = (
@@ -2534,12 +2695,23 @@ class LiquidGlassIsland(QWidget):
         )
         if panel_height != self.panel_height:
             self.panel_height = panel_height
-            self.setFixedSize(self.panel_width, self.panel_height)
-            self.update_screen_metrics()
-            self.move(self.target_x, self.shown_y if self.is_expanded else self.hidden_y)
+            if resize:
+                self.setFixedSize(self.panel_width, self.panel_height)
+                self.update_screen_metrics()
+                self.move(
+                    self.target_x,
+                    self.shown_y if self.is_expanded else self.hidden_y,
+                )
 
     def toggle_theme(self) -> None:
-        self.theme_index = (self.theme_index + 1) % len(self.THEMES)
+        self._set_theme((self.theme_index + 1) % len(self.THEMES))
+
+    def _set_theme(self, theme_index: int) -> None:
+        if not 0 <= theme_index < len(self.THEMES):
+            raise ValueError(f"Índice de tema no válido: {theme_index}")
+        if theme_index == self.theme_index:
+            return
+        self.theme_index = theme_index
         self._apply_theme()
 
     def _apply_theme(self) -> None:
@@ -2572,42 +2744,44 @@ class LiquidGlassIsland(QWidget):
                 margin: 4px 8px;
             }}
         """)
-        self.theme_btn.setText(tr(theme["name"]))
-        self.theme_btn.setStyleSheet(f"""
-            QPushButton {{
-                color: {theme["button_text"]};
-                background: {theme["button_background"]};
-                border: 1px solid {theme["button_border"]};
-                border-radius: 12px;
-                font: 700 8pt "Segoe UI";
-            }}
-            QPushButton:hover {{ background: {theme["button_background"]}; }}
-        """)
-        self.system_info_toggle.setStyleSheet(f"""
-            QCheckBox {{
-                color: {theme["button_text"]};
-                background: {theme["button_background"]};
-                border: 1px solid {theme["button_border"]};
-                border-radius: 12px;
-                padding: 2px 8px;
-                font: 700 8pt "Segoe UI";
-            }}
-            QCheckBox::indicator {{
-                width: 10px;
-                height: 10px;
-                border: 1px solid {theme["button_border"]};
-                border-radius: 3px;
-                background: rgba(0, 0, 0, 36);
-            }}
-            QCheckBox::indicator:checked {{
-                background: {theme["accent"]};
-                border-color: {theme["accent"]};
-            }}
-        """)
+        if self._settings_menu is not None:
+            self._settings_menu.setStyleSheet(self.audio_menu.styleSheet())
+        self._apply_compact_lock_button_style()
         self._animate_to_accent_target()
         self._apply_volume_slider_accent()
         self.update()
         self.wave_bar.update()
+
+    def _apply_compact_lock_button_style(self) -> None:
+        accent = QColor(self._active_accent_color)
+        red, green, blue, _ = accent.getRgb()
+        accent_soft = f"rgba({red}, {green}, {blue}, 78)"
+        accent_active = f"rgba({red}, {green}, {blue}, 118)"
+        accent_border = f"rgba({red}, {green}, {blue}, 205)"
+        self.compact_lock_button.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(
+                    x1: 0, y1: 0, x2: 0, y2: 1,
+                    stop: 0 rgba(255, 255, 255, 30),
+                    stop: 1 rgba(255, 255, 255, 12)
+                );
+                border: 1px solid rgba(255, 255, 255, 65);
+                border-radius: 9px;
+                padding: 0;
+            }}
+            QPushButton:hover {{
+                background: {accent_soft};
+                border-color: rgba(255, 255, 255, 130);
+            }}
+            QPushButton:checked {{
+                background: {accent_active};
+                border-color: {accent_border};
+            }}
+            QPushButton:checked:hover {{
+                background: {accent_soft};
+                border-color: {accent_border};
+            }}
+        """)
 
     def _apply_volume_slider_accent(self) -> None:
         theme = self.THEMES[self.theme_index]

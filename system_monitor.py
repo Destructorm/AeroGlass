@@ -288,16 +288,6 @@ class _TemperatureReader:
             if hwinfo_cpu is not None:
                 cpu_values.append(hwinfo_cpu)
 
-        if not cpu_values and not self._elevated_reader_started and not self._elevation_attempted:
-            if self._start_elevated_reader():
-                elevated_readings = self._wait_for_elevated_temperatures()
-                if elevated_readings is not None:
-                    elevated_cpu, elevated_gpu = elevated_readings
-                    if elevated_cpu is not None:
-                        cpu_values.append(elevated_cpu)
-                    if elevated_gpu is not None:
-                        gpu_values.append(elevated_gpu)
-
         if not gpu_values:
             gpu_temperature = self._read_nvidia_temperature()
             if gpu_temperature is not None:

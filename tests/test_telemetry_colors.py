@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import patch
 
-from system_monitor import SystemMonitorPanel
+from system_monitor import SystemMonitorPanel, _TemperatureReader
 
 
 class TelemetryColorTests(unittest.TestCase):
@@ -37,6 +38,21 @@ class TelemetryColorTests(unittest.TestCase):
         self.assertEqual(
             SystemMonitorPanel._metric_severity("CPU", 90.0, 70.0), "critical"
         )
+
+    def test_missing_cpu_temperature_does_not_request_elevation(self) -> None:
+        reader = _TemperatureReader()
+        with (
+            patch.object(reader, "_read_bundled_temperatures", return_value=(None, None)),
+            patch("system_monitor.pythoncom.CoInitialize"),
+            patch("system_monitor.pythoncom.CoUninitialize"),
+            patch.object(reader, "_read_wmi_temperatures", return_value=([], [])),
+            patch("system_monitor.read_hwinfo_cpu_temperature", return_value=None),
+            patch.object(reader, "_read_nvidia_temperature", return_value=None),
+            patch.object(reader, "_start_elevated_reader") as start_elevated_reader,
+        ):
+            self.assertEqual(reader._read_temperatures(), (None, None))
+
+        start_elevated_reader.assert_not_called()
 
 
 if __name__ == "__main__":

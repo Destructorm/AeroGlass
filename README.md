@@ -19,11 +19,11 @@
 - **Efecto cristal (*Acrylic Blur*):** Desenfoque translúcido nativo en Windows 11.
 - **Control multimedia:** Muestra la canción y el artista actuales con controles de reproducción.
 - **Color adaptativo:** El botón de reproducción, la barra de progreso y los deslizadores de volumen se tiñen gradualmente con el color dominante de la carátula.
-- **Modo compacto:** Cuando no se reproduce música, el HUD se reduce a una píldora de una línea con la hora, el uso de CPU/GPU y la temperatura de CPU; al pasar el cursor vuelve a expandirse.
+- **Modo compacto:** Cuando no se reproduce música, el HUD se reduce a una píldora de una línea con la hora y el rendimiento del sistema. El botón «—» permite mantenerlo compacto y volver a expandirlo cuando quieras.
 - **Cambio rápido de audio:** Selecciona la salida y la entrada de audio desde el botón superior, sin abrir la configuración de Windows.
-- **Ajustes rápidos:** Con clic derecho se puede activar el inicio con Windows mediante una tarea programada, elegir las métricas visibles y ajustar la opacidad del cristal.
-- **Ocultación inteligente:** Visible en el escritorio o al deslizar el ratón por el borde superior central; se oculta automáticamente al abrir juegos o apps a pantalla completa.
-- **Monitor del sistema:** Activa «PC» en el panel superior para consultar uso y temperatura de CPU/GPU, memoria, disco, red y tiempo de actividad. Las temperaturas se leen desde LibreHardwareMonitor/OpenHardwareMonitor; también se intenta ACPI para CPU y `nvidia-smi` para GPU NVIDIA. Si HWiNFO está abierto con *Shared Memory Support* habilitado, AeroGlass puede leer de ahí la temperatura de CPU sin iniciar HWiNFO. Si no hay sensores compatibles, se indica como no disponible.
+- **Ajustes rápidos:** Abre el engranaje para elegir tema, mostrar el rendimiento del hardware, configurar métricas, opacidad y visibilidad del HUD; el clic derecho sigue disponible.
+- **Ocultación inteligente:** El HUD compacto permanece visible fuera de aplicaciones a pantalla completa. Puedes ocultarlo desde Ajustes y mostrarlo acercando el ratón al centro del borde superior.
+- **Monitor del sistema:** Activa «Mostrar rendimiento del hardware» en Ajustes para consultar uso y temperatura de CPU/GPU, memoria, disco, red y tiempo de actividad. Las temperaturas se leen desde LibreHardwareMonitor/OpenHardwareMonitor; también se intenta ACPI para CPU y `nvidia-smi` para GPU NVIDIA. Si HWiNFO está abierto con *Shared Memory Support* habilitado, AeroGlass puede leer de ahí la temperatura de CPU sin iniciar HWiNFO. AeroGlass no solicita permisos de administrador automáticamente; si una temperatura requiere elevación y no hay otra fuente disponible, se indica como no disponible.
 - **Ligero:** Ocupa solo 32MB de RAM (Win11) en uso.
 
 ## Idioma
@@ -39,12 +39,10 @@ distribuido bajo MPL-2.0. El ejecutable incluye la licencia y los avisos de sus
 dependencias en `licenses/`; el código fuente del lector está en
 [`TemperatureReader/`](./TemperatureReader/) y el del proveedor en
 [LibreHardwareMonitor v0.9.6](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/v0.9.6).
-Si no se detecta la temperatura de CPU, AeroGlass puede solicitar elevación
-mediante UAC para iniciar el lector auxiliar; la aplicación principal sigue sin
-elevarse y el permiso se solicita como máximo una vez por ejecución. HWiNFO
-Shared Memory es una fuente opcional; AeroGlass no instala ni inicia HWiNFO. Si
-no se concede el permiso o no hay un sensor compatible en una fuente activa,
-la temperatura se indica como no disponible. Para compilar desde
+El lector auxiliar se ejecuta sin elevación; AeroGlass no solicita permisos de
+administrador automáticamente. HWiNFO Shared Memory es una fuente opcional;
+AeroGlass no instala ni inicia HWiNFO. Si no hay un sensor compatible accesible
+sin elevación, la temperatura se indica como no disponible. Para compilar desde
 `AeroGlass.spec`, se requiere el SDK de .NET y
 se necesita el .NET Framework 4.7.2 o posterior en el sistema de destino.
 
