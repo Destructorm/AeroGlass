@@ -9,7 +9,7 @@ class UpdateTests(unittest.TestCase):
     def test_latest_release_uses_the_bundled_executable_name(self) -> None:
         asset = {
             "name": "AeroGlass.exe",
-            "browser_download_url": "https://github.com/Destructorm/App-HUD-Win/releases/download/v1.7.0/AeroGlass.exe",
+            "browser_download_url": "https://github.com/Destructorm/AeroGlass/releases/download/v1.7.0/AeroGlass.exe",
             "digest": f"sha256:{'a' * 64}",
         }
         response = MagicMock()

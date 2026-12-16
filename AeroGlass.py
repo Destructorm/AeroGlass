@@ -79,7 +79,7 @@ from system_monitor import SystemMonitorPanel
 VERSION = "1.6.0"
 _EXECUTABLE_NAME = "AeroGlass.exe"
 _STARTUP_TASK_NAME = "AeroGlass"
-GITHUB_REPO = "Destructorm/App-HUD-Win"
+GITHUB_REPO = "Destructorm/AeroGlass"
 MAX_UPDATE_SIZE = 200 * 1024 * 1024
 _LOGGER = logging.getLogger(__name__)
 
