@@ -76,12 +76,42 @@ from i18n import tr
 from system_monitor import SystemMonitorPanel
 
 
-VERSION = "1.6.0"
+VERSION = "1.3.1"
 _EXECUTABLE_NAME = "AeroGlass.exe"
 _STARTUP_TASK_NAME = "AeroGlass"
+_INSTANCE_MUTEX_NAME = r"Local\AeroGlass-SingleInstance"
 GITHUB_REPO = "Destructorm/AeroGlass"
 MAX_UPDATE_SIZE = 200 * 1024 * 1024
 _LOGGER = logging.getLogger(__name__)
+
+
+def _acquire_single_instance_mutex(
+    kernel32=None,
+):
+    if kernel32 is None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    kernel32.CreateMutexW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_bool,
+        ctypes.c_wchar_p,
+    ]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
+
+    handle = kernel32.CreateMutexW(None, True, _INSTANCE_MUTEX_NAME)
+    if not handle:
+        return False, None, kernel32
+    if ctypes.get_last_error() == 183:
+        kernel32.CloseHandle(handle)
+        return False, None, kernel32
+    return True, handle, kernel32
+
+
+def _close_instance_mutex(handle, kernel32) -> None:
+    if handle:
+        kernel32.CloseHandle(handle)
 
 
 def _dominant_art_color(image: QImage) -> QColor | None:
@@ -3048,6 +3078,12 @@ class LiquidGlassIsland(QWidget):
 
 
 if __name__ == "__main__":
+    is_primary_instance, instance_mutex_handle, kernel32 = (
+        _acquire_single_instance_mutex()
+    )
+    if not is_primary_instance:
+        sys.exit(0)
+
     app = QApplication(sys.argv)
     window = LiquidGlassIsland()
     app.aboutToQuit.connect(window.cleanup)
@@ -3056,4 +3092,6 @@ if __name__ == "__main__":
             0,
             lambda: threading.Thread(target=comprobar_actualizaciones, daemon=True).start(),
         )
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    _close_instance_mutex(instance_mutex_handle, kernel32)
+    sys.exit(exit_code)
